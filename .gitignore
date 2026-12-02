@@ -1,0 +1,18 @@
+# Build output. ebin/twbs.app is written by hand and nothing regenerates
+# it, so it stays in the repository.
+ebin/*.beam
+test/*.beam
+
+# Private keys and certificates: never commit these.
+certs/*.pem
+certs/*.key
+
+# Runtime data and logs
+data/
+log/
+
+# Dialyzer's type database (rebuilt with: dialyzer --build_plt ...)
+.dialyzer.plt
+
+# Erlang crash dumps
+erl_crash.dump

@@ -1,0 +1,411 @@
+-module(twbs_server_tests).
+
+%% The server process itself: options, code reloads, sys, stopping with
+%% open connections, connection limits and request deadlines.
+
+-include_lib("eunit/include/eunit.hrl").
+
+-import(twbs_test_lib, [req/2]).
+
+-define(PORT, 8099).
+
+%% ---------------------------------------------------------------------
+%% Options are checked before anything starts
+%% ---------------------------------------------------------------------
+
+options_test()
+->
+	?assertEqual({error, {unknown_option, prot}}, twbs:start(#{prot => 1})),
+	?assertEqual({error, no_listeners}, twbs:start(#{port => false})),
+	?assertEqual({error, redirect_needs_https}, twbs:start(#{redirect => true})),
+	?assertEqual({error, {bad_option, validate}}, twbs:start(#{validate => yes})),
+	?assertEqual({error, {bad_option, max_connections}}, twbs:start(#{max_connections => 0})),
+	?assertEqual({error, {bad_option, ip}}, twbs:start(#{ip => {1, 2, 3}})),
+	?assertEqual({error, {bad_option, cors}}, twbs:start(#{cors => #{origins => "http://x"}})),
+	?assertEqual({error, {bad_auth_tokens, "/api"}}, twbs:start(#{auth => [{"/api", nope}]})),
+	?assertEqual({error, {no_handle_function, lists}}, twbs:start(#{routes => [{"/x", lists}]})),
+	?assertEqual({error, {unknown_limit, max_bdy}}, twbs:start(#{limits => #{max_bdy => 1}})),
+	?assertEqual({error, {bad_limit, max_body}}, twbs:start(#{limits => #{max_body => 0}})),
+	?assertEqual({error, {bad_option, hsts}}, twbs:start(#{hsts => yes})),
+	Missing = #{certfile => "nope.pem", keyfile => "nope.pem"},
+	?assertMatch({error, {file_not_found, certfile, _}}, twbs:start(#{https => Missing})),
+	?assertEqual(undefined, whereis(twbs))
+.
+
+%% Tokens can come from an environment variable, read at start.
+env_tokens_test()
+->
+	true = os:putenv("TWBS_TEST_TOKENS", "one, two"),
+	{ok, _} = twbs:start(#{port => ?PORT, auth => [{"/", {env, "TWBS_TEST_TOKENS"}}]}),
+	try
+		?assertMatch({401, _, _}, req("GET", "/")),
+		?assertMatch({404, _, _}, twbs_test_lib:req("GET", "/x", [{"Authorization", "Bearer two"}]))
+	after
+		ok = twbs:stop(),
+		os:unsetenv("TWBS_TEST_TOKENS")
+	end
+.
+
+%% Listening on loopback (the default) is not reachable from another
+%% address of this machine, but ip => any is.
+loopback_test()
+->
+	{ok, _} = twbs:start(#{port => ?PORT}),
+	try
+		{ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, ?PORT, []),
+		gen_tcp:close(Sock),
+		case non_loopback_address() of
+			none -> ok;
+			Ip -> ?assertMatch({error, _}, gen_tcp:connect(Ip, ?PORT, [], 1000))
+		end
+	after
+		ok = twbs:stop()
+	end
+.
+
+non_loopback_address()
+->
+	{ok, Interfaces} = inet:getifaddrs(),
+	Addresses = [Ip || {_Name, Props} <- Interfaces, {addr, Ip = {A, _, _, _}} <- Props, A =/= 127],
+	case Addresses of
+		[Ip | _] -> Ip;
+		[] -> none
+	end
+.
+
+%% ---------------------------------------------------------------------
+%% A running server
+%% ---------------------------------------------------------------------
+
+server_test_() -> {setup, fun setup/0, fun cleanup/1, fun tests/1}.
+
+setup()
+->
+	Dir = twbs_test_lib:tmp_dir(),
+	{ok, _} = users_api:start(#{file => filename:join(Dir, "users.dets")}),
+	ok
+.
+
+cleanup(ok)
+->
+	_ = twbs:stop(),
+	ok = users_api:stop()
+.
+
+tests(ok)
+->
+	[
+		{"survives two code reloads", ?_test(reloads())},
+		{"answers sys messages", ?_test(sys_messages())},
+		{"stop closes open connections", ?_test(stop_closes())},
+		{"proc_lib:stop works too", ?_test(proc_lib_stop())},
+		{"connection limit", ?_test(limit())},
+		{"dead connections don't use up the limit", ?_test(dead_connections())},
+		{timeout, 30, {"headers trickled too slowly get 408", ?_test(slow_headers())}}
+	]
+.
+
+reloads()
+->
+	{ok, Server} = twbs:start(#{port => ?PORT, routes => [{"/api/users", users_api}]}),
+	Store = whereis(users_api),
+	reload(twbs), reload(users_api), timer:sleep(200),
+	reload(twbs), reload(users_api), timer:sleep(500),
+	?assertEqual(Server, whereis(twbs)),
+	?assertEqual(Store, whereis(users_api)),
+	?assertMatch({200, _, _}, req("GET", "/api/users")),
+	ok = twbs:stop()
+.
+
+reload(Module)
+->
+	_ = code:purge(Module),
+	{module, Module} = code:load_file(Module)
+.
+
+sys_messages()
+->
+	{ok, _} = twbs:start(#{port => ?PORT, auth => [{"/private", ["secret"]}]}),
+	try
+		%% One listener per address: IPv4, plus IPv6 where the machine has it.
+		?assertMatch({state, [_ | _], 3000, []}, sys:get_state(twbs)),
+		?assertEqual(users_api, sys:get_state(users_api)),
+		ok = sys:suspend(twbs),
+		?assertMatch({404, _, _}, req("GET", "/nope")),
+		ok = sys:resume(twbs),
+		?assertEqual([], twbs:routes()),
+		%% format_status/1 keeps the token hashes out of status and crash reports.
+		Hash = crypto:hash(sha256, <<"secret">>),
+		?assertEqual(nomatch, binary:match(term_to_binary(sys:get_status(twbs)), Hash))
+	after
+		ok = twbs:stop()
+	end
+.
+
+%% A start that fails in init returns the error, without taking the
+%% linked caller down.
+failed_start_test()
+->
+	{ok, Blocker} = gen_tcp:listen(?PORT, [{ip, loopback}]),
+	try
+		?assertMatch({error, {listen_failed, ?PORT, _}}, twbs:start_link(#{port => ?PORT})),
+		?assertEqual(undefined, whereis(twbs)),
+		?assert(is_process_alive(self()))
+	after
+		gen_tcp:close(Blocker)
+	end
+.
+
+%% While twbs listens on every address, nobody can take over the port on
+%% one of them (Windows would allow that without exclusiveaddruse).
+port_not_shared_test()
+->
+	{ok, _} = twbs:start(#{port => ?PORT, ip => any}),
+	try
+		?assertMatch({error, _}, gen_tcp:listen(?PORT, [{ip, loopback}, {reuseaddr, true}]))
+	after
+		ok = twbs:stop()
+	end
+.
+
+already_running_test()
+->
+	{ok, _} = twbs:start(#{port => ?PORT}),
+	try
+		?assertEqual({error, {already_running, twbs}}, twbs:start(#{port => ?PORT + 1}))
+	after
+		ok = twbs:stop()
+	end,
+	?assertEqual({error, not_running}, twbs:stop())
+.
+
+stop_closes()
+->
+	{ok, _} = twbs:start(#{port => ?PORT}),
+	Sock = kept_alive(),
+	ok = twbs:stop(),
+	?assertMatch({error, _}, twbs_test_lib:recv_response(send_again(Sock)))
+.
+
+proc_lib_stop()
+->
+	{ok, _} = twbs:start(#{port => ?PORT}),
+	Sock = kept_alive(),
+	ok = proc_lib:stop(twbs),
+	?assertMatch({error, _}, twbs_test_lib:recv_response(send_again(Sock))),
+	?assertEqual(undefined, whereis(twbs))
+.
+
+kept_alive()
+->
+	Sock = twbs_test_lib:open(),
+	ok = twbs_test_lib:send_req(Sock, "GET", "/nope", []),
+	{404, _, _} = twbs_test_lib:recv_response(Sock),
+	Sock
+.
+
+send_again(Sock)
+->
+	timer:sleep(100),
+	_ = twbs_test_lib:send_req(Sock, "GET", "/nope", []),
+	Sock
+.
+
+limit()
+->
+	{ok, _} = twbs:start(#{port => ?PORT, max_connections => 2}),
+	A = twbs_test_lib:open(),
+	B = twbs_test_lib:open(),
+	timer:sleep(100),
+	{503, Headers, _} = req("GET", "/"),
+	?assertEqual(<<"1">>, twbs_test_lib:header("retry-after", Headers)),
+	gen_tcp:close(A),
+	timer:sleep(100),
+	?assertMatch({404, _, _}, req("GET", "/nope")),
+	gen_tcp:close(B),
+	ok = twbs:stop()
+.
+
+dead_connections()
+->
+	{ok, _} = twbs:start(#{port => ?PORT, max_connections => 1}),
+	_Doomed = kept_alive(),
+	reload(twbs), timer:sleep(200), reload(twbs), timer:sleep(500),
+	?assertMatch({404, _, _}, req("GET", "/nope")),
+	ok = twbs:stop()
+.
+
+slow_headers()
+->
+	{ok, _} = twbs:start(#{port => ?PORT}),
+	Sock = twbs_test_lib:open(),
+	ok = gen_tcp:send(Sock, <<"GET / HTTP/1.1\r\nHost: x\r\n">>),
+	Started = erlang:monotonic_time(millisecond),
+	{ok, Response} = trickle(Sock, 1),
+	Seconds = (erlang:monotonic_time(millisecond) - Started) div 1000,
+	?assertMatch(<<"HTTP/1.1 408", _/binary>>, Response),
+	?assert(Seconds >= 9 andalso Seconds =< 12),
+	gen_tcp:close(Sock),
+	ok = twbs:stop()
+.
+
+%% One header a second; between headers, look for the server's answer.
+trickle(_Sock, 20) -> {error, no_response};
+trickle(Sock, N)
+->
+	case gen_tcp:recv(Sock, 0, 1000) of
+		{ok, Data} -> {ok, Data};
+		{error, timeout}
+		->
+			_ = gen_tcp:send(Sock, [<<"X-Slow: ">>, integer_to_binary(N), <<"\r\n">>]),
+			trickle(Sock, N + 1);
+		Error -> Error
+	end
+.
+
+%% A request in progress when stop/0 comes finishes; an idle kept-alive
+%% connection is closed straight away.
+drain_test()
+->
+	{ok, _} = twbs:start(#{port => ?PORT, routes => [{"/t", twbs_test_handler}]}),
+	Idle = twbs_test_lib:open(),
+	ok = twbs_test_lib:send_req(Idle, "GET", "/nope", []),
+	{404, _, _} = twbs_test_lib:recv_response(Idle),
+	_ = twbs_test_lib:async(slow, "GET", "/t/slow", [], <<>>),
+	timer:sleep(300),
+	Started = erlang:monotonic_time(millisecond),
+	ok = twbs:stop(),
+	Took = erlang:monotonic_time(millisecond) - Started,
+	?assertEqual(200, twbs_test_lib:await(slow, 5000)),
+	?assert(Took >= 500 andalso Took < 3000),
+	?assertMatch({error, _}, gen_tcp:recv(Idle, 0, 1000))
+.
+
+%% drain_timeout caps the wait: a request that takes longer is cut off.
+drain_timeout_test()
+->
+	{ok, _} = twbs:start(#{port => ?PORT, routes => [{"/t", twbs_test_handler}], limits => #{drain_timeout => 200}}),
+	_ = twbs_test_lib:async(slow, "GET", "/t/slow", [], <<>>),
+	timer:sleep(200),
+	Started = erlang:monotonic_time(millisecond),
+	ok = twbs:stop(),
+	?assert(erlang:monotonic_time(millisecond) - Started < 700),
+	?assertEqual(closed, twbs_test_lib:await(slow, 5000))
+.
+
+%% With loopback (the default), IPv6's ::1 answers too where the machine
+%% has IPv6.
+ipv6_test()
+->
+	{ok, _} = twbs:start(#{port => ?PORT}),
+	try
+		{state, Listeners, _, _} = sys:get_state(twbs),
+		case length(Listeners) of
+			2
+			->
+				{ok, Sock} = gen_tcp:connect({0, 0, 0, 0, 0, 0, 0, 1}, ?PORT, [inet6, binary, {active, false}]),
+				ok = gen_tcp:send(Sock, <<"GET / HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n">>),
+				{ok, <<"HTTP/1.1 200", _/binary>>} = gen_tcp:recv(Sock, 0, 3000),
+				gen_tcp:close(Sock);
+			1 -> ok
+		end
+	after
+		ok = twbs:stop()
+	end
+.
+
+%% A handler that takes too long gets 504, and its worker is gone; the
+%% connection and the server carry on.
+handler_timeout_test()
+->
+	{ok, _} = twbs:start(#{port => ?PORT, routes => [{"/t", twbs_test_handler}], limits => #{handler_timeout => 300}}),
+	try
+		Before = length(processes()),
+		Started = erlang:monotonic_time(millisecond),
+		?assertMatch({504, _, _}, req("GET", "/t/hang")),
+		?assert(erlang:monotonic_time(millisecond) - Started < 2000),
+		timer:sleep(100),
+		?assert(length(processes()) =< Before),
+		?assertMatch({200, _, <<"ok">>}, req("GET", "/t/frame"))
+	after
+		ok = twbs:stop()
+	end
+.
+
+%% Hidden files are not served; .well-known is.
+hidden_files_test()
+->
+	Www = twbs_test_lib:tmp_dir(),
+	twbs_test_lib:write_file(Www, ".env", <<"SECRET=1">>),
+	twbs_test_lib:write_file(Www, ".git/config", <<"[core]">>),
+	twbs_test_lib:write_file(Www, ".well-known/security.txt", <<"Contact: x">>),
+	{ok, _} = twbs:start(#{port => ?PORT, docroot => Www}),
+	try
+		?assertMatch({403, _, _}, req("GET", "/.env")),
+		?assertMatch({403, _, _}, req("GET", "/.git/config")),
+		?assertMatch({403, _, _}, req("GET", "/%2Eenv")),
+		?assertMatch({200, _, <<"Contact: x">>}, req("GET", "/.well-known/security.txt"))
+	after
+		ok = twbs:stop()
+	end
+.
+
+%% A link inside www (a junction on Windows, where symbolic links need
+%% extra rights) must not lead out of it.
+links_test()
+->
+	Dir = twbs_test_lib:tmp_dir(),
+	Www = filename:join(Dir, "www"),
+	twbs_test_lib:write_file(Www, "plain.txt", <<"plain">>),
+	twbs_test_lib:write_file(Dir, "outside/secret.txt", <<"secret">>),
+	Link = filename:join(Www, "linked"),
+	ok = make_dir_link(filename:join(Dir, "outside"), Link),
+	{ok, _} = twbs:start(#{port => ?PORT, docroot => Www}),
+	try
+		?assertMatch({200, _, <<"plain">>}, req("GET", "/plain.txt")),
+		?assertMatch({403, _, _}, req("GET", "/linked/secret.txt")),
+		?assertMatch({403, _, _}, req("GET", "/linked/"))
+	after
+		ok = twbs:stop(),
+		%% Remove the link itself (not what it points to) before anything
+		%% deletes the folder: file:del_dir_r would follow it.
+		ok = remove_link(Link)
+	end
+.
+
+remove_link(Link)
+->
+	case os:type() of
+		{win32, _} -> file:del_dir(Link);
+		_ -> file:delete(Link)
+	end
+.
+
+make_dir_link(Target, Link)
+->
+	case os:type() of
+		{win32, _}
+		->
+			_ = os:cmd(["mklink /J \"", filename:nativename(Link), "\" \"", filename:nativename(Target), "\""]),
+			case file:read_link_info(Link) of
+				{ok, _} -> ok;
+				Error -> Error
+			end;
+		_ -> file:make_symlink(Target, Link)
+	end
+.
+
+%% A response finished while the server stops says Connection: close.
+close_while_stopping_test()
+->
+	{ok, _} = twbs:start(#{port => ?PORT, routes => [{"/t", twbs_test_handler}]}),
+	Sock = twbs_test_lib:open(),
+	ok = twbs_test_lib:send_req(Sock, "GET", "/t/slow", []),
+	timer:sleep(300),
+	_ = spawn(twbs, stop, []),
+	{200, Headers, <<"slow">>} = twbs_test_lib:recv_response(Sock),
+	?assertEqual(<<"close">>, twbs_test_lib:header("connection", Headers)),
+	gen_tcp:close(Sock),
+	timer:sleep(500),
+	?assertEqual(undefined, whereis(twbs))
+.

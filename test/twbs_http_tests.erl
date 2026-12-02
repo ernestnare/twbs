@@ -1,0 +1,396 @@
+-module(twbs_http_tests).
+
+%% HTTP behaviour of a running server: static files, routes, auth, CORS,
+%% the users API, request parsing rules, OpenAPI and the access log.
+
+-include_lib("eunit/include/eunit.hrl").
+
+-import(twbs_test_lib, [req/2, req/3, req/4, raw/1, header/2]).
+
+-define(TOKEN, "t0ken").
+-define(AUTH, {"Authorization", "Bearer " ++ ?TOKEN}).
+-define(JSON, {"Content-Type", "application/json"}).
+
+http_test_() -> {setup, fun setup/0, fun cleanup/1, fun tests/1}.
+
+setup()
+->
+	Dir = twbs_test_lib:tmp_dir(),
+	Www = filename:join(Dir, "www"),
+	twbs_test_lib:write_file(Www, "index.html", <<"<h1>home</h1>">>),
+	twbs_test_lib:write_file(Www, "page.txt", binary:copy(<<"hello twbs ">>, 400)),
+	twbs_test_lib:write_file(Www, "big.bin", crypto:strong_rand_bytes(300000)),
+	twbs_test_lib:write_file(Www, "app.wasm", <<0, "asm", 1, 0, 0, 0>>),
+	twbs_test_lib:write_file(Www, "font.woff2", <<"wOF2">>),
+	twbs_test_lib:write_file(Www, "guide/index.html", <<"<a href=\"page.html\">page</a>">>),
+	{ok, _} = users_api:start(#{file => filename:join(Dir, "users.dets")}),
+	Log = filename:join(Dir, "access.log"),
+	{ok, _} = twbs:start(#{
+		port => twbs_test_lib:port(),
+		docroot => Www,
+		routes => [{"/api/users", users_api}, {"/demo", twbs_demo}, {"/t", twbs_test_handler}],
+		auth => [{"/api", [?TOKEN]}],
+		cors => #{origins => ["http://app.example"]},
+		access_log => Log}),
+	#{dir => Dir, www => Www, log => Log}
+.
+
+cleanup(_Ctx)
+->
+	ok = twbs:stop(),
+	ok = users_api:stop()
+.
+
+tests(Ctx)
+->
+	[
+		{"index.html for /", ?_test(index())},
+		{"Date and Server headers", ?_test(date_header())},
+		{"ETag and If-None-Match", ?_test(etag())},
+		{"Last-Modified and If-Modified-Since", ?_test(last_modified())},
+		{"byte ranges", ?_test(ranges())},
+		{"gzip for text files", ?_test(gzip(Ctx))},
+		{"big file streamed intact, HEAD length", ?_test(big_file(Ctx))},
+		{"path traversal refused", ?_test(traversal())},
+		{"POST to a static file", ?_test(static_post())},
+		{"missing file", ?_test(?assertMatch({404, _, _}, req("GET", "/nope.txt")))},
+		{"demo handler", ?_test(demo())},
+		{"crashing handler gives 500", ?_test(crash())},
+		{"auth", ?_test(auth())},
+		{"CORS", ?_test(cors())},
+		{"users API with a token", ?_test(users())},
+		{"chunked upload", ?_test(chunked())},
+		{"body limits and encodings", ?_test(bodies())},
+		{"Host and Expect rules", ?_test(host_and_expect())},
+		{"keep-alive", ?_test(keep_alive())},
+		{"JSON errors for JSON clients", ?_test(json_errors())},
+		{"openapi.json marks protected paths", ?_test(openapi())},
+		{"access log", ?_test(access_log(Ctx))},
+		{"header and URL size limits", ?_test(header_limits())},
+		{"security headers", ?_test(security_headers())},
+		{"file types", ?_test(file_types())},
+		{"users list in pages", ?_test(paging())},
+		{"email addresses checked", ?_test(emails())},
+		{"names up to 100 characters", ?_test(long_names())},
+		{"an email belongs to one user", ?_test(unique_emails())},
+		{"PATCHes at the same time don't undo each other", ?_test(concurrent_patches())},
+		{"folder without its slash is redirected", ?_test(folder_slash())},
+		{"docs page checks the CDN files", ?_test(docs_integrity())}
+	]
+.
+
+index() -> ?assertMatch({200, _, <<"<h1>home</h1>">>}, req("GET", "/")).
+
+date_header()
+->
+	{200, Headers, _} = req("GET", "/"),
+	?assertMatch(<<_:3/binary, ", ", _/binary>>, header("date", Headers)),
+	?assertEqual(<<"twbs">>, header("server", Headers))
+.
+
+etag()
+->
+	{200, Headers, _} = req("GET", "/page.txt"),
+	ETag = header("etag", Headers),
+	?assertEqual(<<"no-cache">>, header("cache-control", Headers)),
+	?assertMatch({304, _, <<>>}, req("GET", "/page.txt", [{"If-None-Match", ETag}])),
+	?assertMatch({304, _, <<>>}, req("GET", "/page.txt", [{"If-None-Match", [<<"W/">>, ETag]}])),
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"If-None-Match", "\"other\""}]))
+.
+
+last_modified()
+->
+	{200, Headers, _} = req("GET", "/page.txt"),
+	Date = header("last-modified", Headers),
+	?assertMatch({304, _, _}, req("GET", "/page.txt", [{"If-Modified-Since", Date}])),
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"If-Modified-Since", "Sat, 01 Jan 2000 00:00:00 GMT"}]))
+.
+
+ranges()
+->
+	{206, Headers, Body} = req("GET", "/page.txt", [{"Range", "bytes=0-9"}]),
+	?assertEqual(<<"hello twbs">>, Body),
+	?assertEqual(<<"bytes 0-9/4400">>, header("content-range", Headers)),
+	?assertMatch({206, _, <<"twbs ">>}, req("GET", "/page.txt", [{"Range", "bytes=-5"}])),
+	?assertMatch({416, _, _}, req("GET", "/page.txt", [{"Range", "bytes=99999-"}])),
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"Range", "bytes=0-1,5-6"}])),
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"Range", "bytes=0-9"}, {"If-Range", "\"old\""}]))
+.
+
+gzip(#{www := Www})
+->
+	{ok, Original} = file:read_file(filename:join(Www, "page.txt")),
+	{200, Headers, Body} = req("GET", "/page.txt", [{"Accept-Encoding", "gzip, br"}]),
+	?assertEqual(<<"gzip">>, header("content-encoding", Headers)),
+	?assertEqual(Original, zlib:gunzip(Body)),
+	?assert(byte_size(Body) < byte_size(Original)),
+	{200, Plain, _} = req("GET", "/page.txt", [{"Accept-Encoding", "gzip;q=0"}]),
+	?assertEqual(undefined, header("content-encoding", Plain))
+.
+
+big_file(#{www := Www})
+->
+	{ok, Original} = file:read_file(filename:join(Www, "big.bin")),
+	?assertMatch({200, _, Original}, req("GET", "/big.bin")),
+	{200, Headers, <<>>} = req("HEAD", "/big.bin"),
+	?assertEqual(<<"300000">>, header("content-length", Headers))
+.
+
+traversal()
+->
+	?assertMatch({403, _, _}, raw(<<"GET /..%2Fsrc%2Ftwbs.erl HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>)),
+	?assertMatch({403, _, _}, raw(<<"GET /%2e%2e/src/twbs.erl HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>))
+.
+
+static_post()
+->
+	{405, Headers, _} = req("POST", "/page.txt", [], <<"x">>),
+	?assertEqual(<<"GET, HEAD">>, header("allow", Headers))
+.
+
+demo()
+->
+	{200, _, Body} = req("GET", "/demo?name=%3Cb%3EAda"),
+	?assertNotEqual(nomatch, binary:match(Body, <<"Hello, &lt;b&gt;Ada!">>))
+.
+
+crash()
+->
+	?assertMatch({500, _, _}, req("GET", "/t/crash")),
+	?assertMatch({500, _, _}, req("GET", "/t/bad"))
+.
+
+auth()
+->
+	{401, Headers, _} = req("GET", "/api/users"),
+	?assertEqual(<<"Bearer realm=\"twbs\"">>, header("www-authenticate", Headers)),
+	?assertMatch({401, _, _}, req("GET", "/api/users", [{"Authorization", "Bearer wrong"}])),
+	?assertMatch({200, _, _}, req("GET", "/api/users", [?AUTH])),
+	?assertMatch({200, _, _}, req("GET", "/api/users", [{"authorization", "bearer " ++ ?TOKEN}])),
+	?assertMatch({200, _, _}, req("GET", "/page.txt"))
+.
+
+cors()
+->
+	Preflight = [
+		{"Origin", "http://app.example"},
+		{"Access-Control-Request-Method", "POST"},
+		{"Access-Control-Request-Headers", "authorization, content-type"}],
+	{204, Pre, _} = req("OPTIONS", "/api/users", Preflight),
+	?assertEqual(<<"http://app.example">>, header("access-control-allow-origin", Pre)),
+	?assertEqual(<<"authorization, content-type">>, header("access-control-allow-headers", Pre)),
+	{200, Allowed, _} = req("GET", "/api/users", [?AUTH, {"Origin", "http://app.example"}]),
+	?assertEqual(<<"http://app.example">>, header("access-control-allow-origin", Allowed)),
+	{200, Other, _} = req("GET", "/page.txt", [{"Origin", "http://evil.example"}]),
+	?assertEqual(undefined, header("access-control-allow-origin", Other))
+.
+
+users()
+->
+	{201, Created, Body} = req("POST", "/api/users", [?AUTH, ?JSON], <<"{\"name\":\"Ada\"}">>),
+	#{<<"id">> := Id} = json:decode(Body),
+	Location = iolist_to_binary(["/api/users/", integer_to_binary(Id)]),
+	?assertEqual(Location, header("location", Created)),
+	?assertMatch({200, _, _}, req("GET", binary_to_list(Location), [?AUTH])),
+	?assertMatch({200, _, _}, req("PATCH", binary_to_list(Location), [?AUTH, ?JSON], <<"{\"email\":\"a@b.c\"}">>)),
+	?assertMatch({422, _, _}, req("POST", "/api/users", [?AUTH, ?JSON], <<"{\"name\":5}">>)),
+	?assertMatch({400, _, _}, req("GET", "/api/users/abc", [?AUTH])),
+	?assertMatch({204, _, <<>>}, req("DELETE", binary_to_list(Location), [?AUTH])),
+	?assertMatch({404, _, _}, req("GET", binary_to_list(Location), [?AUTH]))
+.
+
+chunked()
+->
+	Body = <<"9\r\n{\"name\":\"\r\n6\r\nChunk\"\r\n1\r\n}\r\n0\r\n\r\n">>,
+	{201, _, Created} = req("POST", "/api/users", [?AUTH, ?JSON, {"Transfer-Encoding", "chunked"}], Body),
+	?assertMatch(#{<<"name">> := <<"Chunk">>}, json:decode(Created))
+.
+
+bodies()
+->
+	Big = binary:copy(<<"x">>, 1100000),
+	?assertMatch({413, _, _}, req("POST", "/t/items", [?JSON], Big)),
+	Post = <<"POST /t/items HTTP/1.1\r\nHost: x\r\n">>,
+	?assertMatch({501, _, _}, raw([Post, <<"Transfer-Encoding: gzip\r\nConnection: close\r\n\r\n">>])),
+	?assertMatch({400, _, _}, raw([Post, <<"Transfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\nx">>]))
+.
+
+host_and_expect()
+->
+	?assertMatch({400, _, _}, raw(<<"GET / HTTP/1.1\r\nConnection: close\r\n\r\n">>)),
+	?assertMatch({400, _, _}, raw(<<"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: close\r\n\r\n">>)),
+	?assertMatch({200, _, _}, raw(<<"GET / HTTP/1.0\r\n\r\n">>)),
+	?assertMatch({417, _, _}, raw(<<"GET / HTTP/1.1\r\nHost: x\r\nExpect: nope\r\nConnection: close\r\n\r\n">>))
+.
+
+keep_alive()
+->
+	Sock = twbs_test_lib:open(),
+	ok = twbs_test_lib:send_req(Sock, "GET", "/", []),
+	?assertMatch({200, _, _}, twbs_test_lib:recv_response(Sock)),
+	ok = twbs_test_lib:send_req(Sock, "GET", "/page.txt", []),
+	?assertMatch({200, _, _}, twbs_test_lib:recv_response(Sock)),
+	gen_tcp:close(Sock)
+.
+
+json_errors()
+->
+	{404, Headers, Body} = req("GET", "/nope", [{"Accept", "application/json"}]),
+	?assertEqual(<<"application/json">>, header("content-type", Headers)),
+	?assertMatch(#{<<"status">> := 404}, json:decode(Body))
+.
+
+openapi()
+->
+	{200, _, Body} = req("GET", "/openapi.json"),
+	Spec = json:decode(Body),
+	?assertMatch(#{<<"components">> := #{<<"securitySchemes">> := #{<<"bearerAuth">> := _}}}, Spec),
+	#{<<"paths">> := #{<<"/api/users">> := #{<<"get">> := Get}, <<"/t/items">> := #{<<"get">> := Open}}} = Spec,
+	?assertEqual([#{<<"bearerAuth">> => []}], maps:get(<<"security">>, Get)),
+	?assertEqual(error, maps:find(<<"security">>, Open))
+.
+
+access_log(#{log := Log})
+->
+	_ = req("GET", "/page.txt", [{"User-Agent", "eunit"}]),
+	ok = logger_std_h:filesync(twbs_access_log),
+	{ok, Lines} = file:read_file(Log),
+	?assertNotEqual(nomatch, binary:match(Lines, <<"127.0.0.1 http GET /page.txt 200 4400 ">>)),
+	?assertNotEqual(nomatch, binary:match(Lines, <<"\"eunit\"">>))
+.
+
+header_limits()
+->
+	Get = <<"GET / HTTP/1.1\r\nHost: x\r\n">>,
+	Many = [filler_header(N) || N <- lists:seq(1, 40)],
+	?assertMatch({431, _, _}, raw([Get, Many, <<"\r\n">>])),
+	?assertMatch({431, _, _}, raw([Get, <<"X: ">>, binary:copy(<<"a">>, 40000), <<"\r\n\r\n">>])),
+	?assertMatch({414, _, _}, raw([<<"GET /">>, binary:copy(<<"a">>, 40000), <<" HTTP/1.1\r\nHost: x\r\n\r\n">>])),
+	?assertMatch({200, _, _}, req("GET", "/"))
+.
+
+%% "X-7: aaa...a" with 1000 a's.
+filler_header(N) -> [<<"X-">>, integer_to_binary(N), <<": ">>, binary:copy(<<"a">>, 1000), <<"\r\n">>].
+
+security_headers()
+->
+	{200, Headers, _} = req("GET", "/"),
+	?assertEqual(<<"nosniff">>, header("x-content-type-options", Headers)),
+	?assertEqual(<<"DENY">>, header("x-frame-options", Headers)),
+	?assertEqual(<<"frame-ancestors 'none'">>, header("content-security-policy", Headers)),
+	?assertEqual(<<"strict-origin-when-cross-origin">>, header("referrer-policy", Headers)),
+	?assertEqual(undefined, header("strict-transport-security", Headers)),
+	{404, Errors, _} = req("GET", "/nope"),
+	?assertEqual(<<"nosniff">>, header("x-content-type-options", Errors)),
+	%% A handler's own value wins, and isn't sent twice.
+	{200, Own, _} = req("GET", "/t/frame"),
+	?assertEqual([<<"SAMEORIGIN">>], [Value || {<<"x-frame-options">>, Value} <- Own])
+.
+
+file_types()
+->
+	{200, Wasm, _} = req("GET", "/app.wasm"),
+	?assertEqual(<<"application/wasm">>, header("content-type", Wasm)),
+	{200, Font, _} = req("GET", "/font.woff2"),
+	?assertEqual(<<"font/woff2">>, header("content-type", Font))
+.
+
+paging()
+->
+	{200, _, Before} = req("GET", "/api/users?limit=1000", [?AUTH]),
+	Existing = length(json:decode(Before)),
+	[{201, _, _} = req("POST", "/api/users", [?AUTH, ?JSON], <<"{\"name\":\"Page\"}">>) || _ <- lists:seq(1, 3)],
+	Total = Existing + 3,
+	{200, First, Page1} = req("GET", "/api/users?limit=2", [?AUTH]),
+	?assertEqual(2, length(json:decode(Page1))),
+	?assertEqual(integer_to_binary(Total), header("x-total-count", First)),
+	?assertEqual(<<"</api/users?limit=2&offset=2>; rel=\"next\"">>, header("link", First)),
+	Last = integer_to_list(Total - 1),
+	{200, LastHeaders, Page2} = req("GET", "/api/users?limit=2&offset=" ++ Last, [?AUTH]),
+	?assertEqual(1, length(json:decode(Page2))),
+	?assertEqual(undefined, header("link", LastHeaders)),
+	?assertMatch({400, _, _}, req("GET", "/api/users?limit=0", [?AUTH])),
+	?assertMatch({400, _, _}, req("GET", "/api/users?limit=5000", [?AUTH]))
+.
+
+emails()
+->
+	{422, _, Body} = post_user(<<"{\"name\":\"Ada\",\"email\":\"not-an-address\"}">>),
+	#{<<"details">> := [Detail]} = json:decode(Body),
+	Expected = #{<<"in">> => <<"body">>, <<"field">> => <<"/email">>, <<"message">> => <<"must be a valid email">>},
+	?assertEqual(Expected, Detail),
+	?assertMatch({201, _, _}, post_user(<<"{\"name\":\"Ada\",\"email\":\"ada@example.com\"}">>)),
+	?assertMatch({201, _, _}, post_user(<<"{\"name\":\"Ada\",\"email\":null}">>))
+.
+
+post_user(Body) -> req("POST", "/api/users", [?AUTH, ?JSON], Body).
+
+%% Characters, not bytes: 100 two-byte letters still fit. The validator
+%% catches a long name before users_api does.
+long_names()
+->
+	Name = long_name(100),
+	?assertMatch({201, _, _}, post_user(iolist_to_binary(["{\"name\":\"", Name, "\"}"]))),
+	{422, _, Body} = post_user(iolist_to_binary(["{\"name\":\"", long_name(101), "\"}"])),
+	?assertMatch(#{<<"details">> := [#{<<"field">> := <<"/name">>}]}, json:decode(Body))
+.
+
+long_name(Length) -> binary:copy(<<"é"/utf8>>, Length).
+
+%% In any case; changing a user to its own email is fine.
+unique_emails()
+->
+	{201, _, Grace} = post_user(<<"{\"name\":\"Grace\",\"email\":\"grace@example.com\"}">>),
+	#{<<"id">> := GraceId} = json:decode(Grace),
+	{409, _, Body} = post_user(<<"{\"name\":\"Copy\",\"email\":\"GRACE@example.com\"}">>),
+	?assertEqual(#{<<"error">> => <<"email is already in use">>}, json:decode(Body)),
+	{201, _, Other} = post_user(<<"{\"name\":\"Other\",\"email\":\"other@example.com\"}">>),
+	#{<<"id">> := OtherId} = json:decode(Other),
+	OtherPath = "/api/users/" ++ integer_to_list(OtherId),
+	GracePath = "/api/users/" ++ integer_to_list(GraceId),
+	Taken = <<"{\"email\":\"grace@EXAMPLE.com\"}">>,
+	?assertMatch({409, _, _}, req("PATCH", OtherPath, [?AUTH, ?JSON], Taken)),
+	Replace = <<"{\"name\":\"O\",\"email\":\"grace@example.com\"}">>,
+	?assertMatch({409, _, _}, req("PUT", OtherPath, [?AUTH, ?JSON], Replace)),
+	?assertMatch({200, _, _}, req("PATCH", GracePath, [?AUTH, ?JSON], Taken)),
+	%% Once Grace is gone, the address is free again.
+	?assertMatch({204, _, _}, req("DELETE", GracePath, [?AUTH])),
+	?assertMatch({200, _, _}, req("PATCH", OtherPath, [?AUTH, ?JSON], Taken))
+.
+
+%% Half the PATCHes change the name, half the email, all at once. Each
+%% must keep the other's change.
+concurrent_patches()
+->
+	{201, _, Created} = req("POST", "/api/users", [?AUTH, ?JSON], <<"{\"name\":\"Start\"}">>),
+	#{<<"id">> := Id} = json:decode(Created),
+	Path = "/api/users/" ++ integer_to_list(Id),
+	Bodies = [patch_body(N) || N <- lists:seq(1, 20)],
+	_ = [twbs_test_lib:async(patched, "PATCH", Path, [?AUTH, ?JSON], Body) || Body <- Bodies],
+	Statuses = [twbs_test_lib:await(patched, 10000) || _ <- Bodies],
+	?assertEqual(lists:duplicate(20, 200), Statuses),
+	{200, _, Final} = req("GET", Path, [?AUTH]),
+	#{<<"name">> := Name, <<"email">> := Email} = json:decode(Final),
+	?assertNotEqual(<<"Start">>, Name),
+	?assertNotEqual(null, Email)
+.
+
+patch_body(N) when N rem 2 =:= 0 -> iolist_to_binary(["{\"name\":\"Name", integer_to_list(N), "\"}"]);
+patch_body(N) -> iolist_to_binary(["{\"email\":\"e", integer_to_list(N), "@example.com\"}"]).
+
+folder_slash()
+->
+	{301, Headers, <<>>} = req("GET", "/guide"),
+	?assertEqual(<<"/guide/">>, header("location", Headers)),
+	{301, WithQuery, <<>>} = req("GET", "/guide?x=1"),
+	?assertEqual(<<"/guide/?x=1">>, header("location", WithQuery)),
+	?assertMatch({200, _, <<"<a href=\"page.html\">page</a>">>}, req("GET", "/guide/")),
+	?assertMatch({200, _, _}, req("GET", "/page.txt"))
+.
+
+docs_integrity()
+->
+	{200, _, Page} = req("GET", "/docs"),
+	?assertEqual(2, length(binary:matches(Page, <<" integrity=\"sha256-">>))),
+	?assertEqual(2, length(binary:matches(Page, <<"crossorigin=\"anonymous\"">>)))
+.

@@ -1,0 +1,656 @@
+-module(twbs_features_tests).
+
+%% Features that need server options of their own, so each test starts a
+%% server with them and stops it after: reverse proxies, rate limits,
+%% /healthz and /metrics, certificate reload, gzip for handlers, streaming
+%% and Server-Sent Events, WebSockets, uploads and response validation.
+
+-include_lib("eunit/include/eunit.hrl").
+
+-import(twbs_test_lib, [req/2, req/3, req/4, raw/1, header/2, ws_open/2, ws_send/3, ws_recv/1, form/1]).
+
+-define(ROUTES, [{"/t", twbs_test_handler}]).
+-define(SECRET, {"Authorization", "Bearer secret"}).
+-define(FORM, {"Content-Type", "multipart/form-data; boundary=XyZ"}).
+
+features_test_()
+->
+	{timeout, 120, [
+		{"X-Forwarded-For and -Proto only from trusted proxies", ?_test(proxies())},
+		{"rate limit per client, /healthz exempt", ?_test(with(rate_options(), fun rate_limit/0))},
+		{"failed logins block even good tokens", ?_test(with(login_options(), fun login_limit/0))},
+		{"IPv6 clients counted by /64", ?_test(with(ipv6_options(), fun ipv6_limit/0))},
+		{"connections per client", ?_test(with(client_options(), fun client_connections/0))},
+		{"trusted proxies' connections not limited", ?_test(with(proxy_options(), fun proxy_connections/0))},
+		{"/healthz and /metrics", ?_test(health_and_metrics())},
+		{"certificates reloaded", ?_test(certificates())},
+		{"gzip for handler answers", ?_test(with(#{}, fun gzip/0))},
+		{"gzip can be turned off", ?_test(with(#{compress => false}, fun no_gzip/0))},
+		{"streamed answers", ?_test(with(#{}, fun streams/0))},
+		{"Server-Sent Events", ?_test(with(#{}, fun events/0))},
+		{"streams told when the server stops", ?_test(stopping_streams())},
+		{"WebSocket frames", ?_test(with(#{}, fun websocket/0))},
+		{"WebSocket errors close the connection", ?_test(with(#{}, fun websocket_errors/0))},
+		{"WebSocket handshake checks", ?_test(with(#{}, fun websocket_handshake/0))},
+		{"WebSockets closed when the server stops", ?_test(websocket_stop())},
+		{"uploads beyond max_body", ?_test(with(upload_options(), fun uploads/0))},
+		{"upload_dir, forgotten uploads removed", ?_test(upload_dir())},
+		{"multipart parsing", ?_test(multipart())},
+		{"multipart from a file, delimiter across reads", ?_test(multipart_file())},
+		{"answers checked against OpenAPI", ?_test(response_checks())},
+		{"mismatched answers logged", ?_test(with(#{validate_responses => true}, fun response_logged/0))}]}
+.
+
+with(Opts, Test) -> with(Opts, Test, []).
+
+%% Runs Test(Args...) with a server started with Opts on top of the test
+%% routes.
+with(Opts, Test, Args)
+->
+	Base = #{port => twbs_test_lib:port(), docroot => twbs_test_lib:tmp_dir(), routes => ?ROUTES},
+	{ok, _} = twbs:start(maps:merge(Base, Opts)),
+	try
+		apply(Test, Args)
+	after
+		ok = twbs:stop()
+	end
+.
+
+json(Body) -> json:decode(Body).
+
+%% ---------------------------------------------------------------------
+%% Reverse proxies
+%% ---------------------------------------------------------------------
+
+proxies()
+->
+	with(#{}, fun untrusted/0),
+	with(#{trusted_proxies => [{{127, 0, 0, 0}, 8}]}, fun trusted/0),
+	%% A client behind a proxy that isn't trusted can't pretend.
+	with(#{trusted_proxies => [{10, 0, 0, 1}]}, fun untrusted/0),
+	?assertEqual({error, {bad_option, trusted_proxies}}, twbs:start(#{trusted_proxies => [nonsense]})),
+	?assertEqual({error, {bad_option, trusted_proxies}}, twbs:start(#{trusted_proxies => [{{10, 0, 0, 0}, 33}]}))
+.
+
+untrusted()
+->
+	{200, _, Body} = req("GET", "/t/x", [{"X-Forwarded-For", "6.6.6.6"}, {"X-Forwarded-Proto", "https"}]),
+	?assertMatch(#{<<"client">> := <<"127.0.0.1">>, <<"scheme">> := <<"http">>}, json(Body))
+.
+
+trusted()
+->
+	Headers = [{"X-Forwarded-For", "6.6.6.6, 203.0.113.7, 127.0.0.5"}, {"X-Forwarded-Proto", "https"}],
+	{200, _, Body} = req("GET", "/t/x", Headers),
+	?assertMatch(#{<<"client">> := <<"203.0.113.7">>, <<"scheme">> := <<"https">>}, json(Body)),
+	{200, _, Body6} = req("GET", "/t/x", [{"X-Forwarded-For", "[2001:db8::1]:4711"}]),
+	?assertMatch(#{<<"client">> := <<"2001:db8::1">>}, json(Body6))
+.
+
+%% ---------------------------------------------------------------------
+%% Rate limits. Windows of an hour, so the test can't straddle two.
+%% ---------------------------------------------------------------------
+
+rate_options() -> #{rate_limit => #{requests => 3, per => 3600}}.
+
+rate_limit()
+->
+	[?assertMatch({200, _, _}, req("GET", "/healthz")) || _ <- lists:seq(1, 5)],
+	[?assertMatch({200, _, _}, req("GET", "/t/x")) || _ <- lists:seq(1, 3)],
+	{429, Headers, _} = req("GET", "/t/x"),
+	Wait = binary_to_integer(header("retry-after", Headers)),
+	?assert(Wait >= 1 andalso Wait =< 3600),
+	?assertMatch({429, _, _}, req("GET", "/nothing.txt")),
+	?assertMatch({200, _, _}, req("GET", "/healthz"))
+.
+
+login_options() -> #{rate_limit => #{per => 3600, auth_failures => 2}, auth => [{"/t/private", ["secret"]}]}.
+
+login_limit()
+->
+	?assertMatch({200, _, _}, req("GET", "/t/private", [?SECRET])),
+	?assertMatch({401, _, _}, req("GET", "/t/private", [{"Authorization", "Bearer guess1"}])),
+	?assertMatch({401, _, _}, req("GET", "/t/private")),
+	?assertMatch({429, _, _}, req("GET", "/t/private", [?SECRET])),
+	%% Paths without auth are still open to the client.
+	?assertMatch({200, _, _}, req("GET", "/t/public")),
+	?assertMatch({error, {bad_rate_limit, per}}, twbs:start(#{rate_limit => #{per => 0}})),
+	?assertMatch({error, {unknown_rate_limit, burst}}, twbs:start(#{rate_limit => #{burst => 1}}))
+.
+
+ipv6_options()
+->
+	#{trusted_proxies => [{{127, 0, 0, 0}, 8}], rate_limit => #{requests => 2, per => 3600}}
+.
+
+%% Addresses in one /64 share a counter; an IPv4 address mapped into IPv6
+%% shares the IPv4 address's.
+ipv6_limit()
+->
+	?assertEqual(200, from("2001:db8::1")),
+	?assertEqual(200, from("2001:db8::2")),
+	?assertEqual(429, from("2001:db8::3")),
+	?assertEqual(200, from("2001:db8:0:1::1")),
+	?assertEqual(200, from("::ffff:203.0.113.9")),
+	?assertEqual(200, from("203.0.113.9")),
+	?assertEqual(429, from("203.0.113.9"))
+.
+
+from(Address)
+->
+	{Status, _, _} = req("GET", "/t/x", [{"X-Forwarded-For", Address}]),
+	Status
+.
+
+%% Two kept-alive connections from 127.0.0.1 at most; a third gets 503,
+%% and once one closes there is room again.
+client_options() -> #{limits => #{max_client_connections => 2}}.
+
+client_connections()
+->
+	First = kept_open(),
+	_Second = kept_open(),
+	Third = twbs_test_lib:open(),
+	ok = twbs_test_lib:send_req(Third, "GET", "/t/x", []),
+	?assertMatch({503, _, _}, twbs_test_lib:recv_response(Third)),
+	ok = gen_tcp:close(Third),
+	ok = gen_tcp:close(First),
+	?assertEqual(200, retry_until_open(20)),
+	?assertMatch({error, {bad_limit, max_client_connections}}, twbs:start(#{limits => #{max_client_connections => 0}}))
+.
+
+proxy_options() -> #{trusted_proxies => [{127, 0, 0, 1}], limits => #{max_client_connections => 1}}.
+
+proxy_connections()
+->
+	_ = [kept_open() || _ <- lists:seq(1, 3)],
+	ok
+.
+
+%% A connection with one request answered on it, left open.
+kept_open()
+->
+	Sock = twbs_test_lib:open(),
+	ok = twbs_test_lib:send_req(Sock, "GET", "/t/x", []),
+	{200, _, _} = twbs_test_lib:recv_response(Sock),
+	Sock
+.
+
+%% The server notices a closed connection a moment after the client.
+retry_until_open(0) -> gave_up;
+retry_until_open(Tries)
+->
+	case req("GET", "/t/x") of
+		{200, _, _} -> 200;
+		_
+		->
+			timer:sleep(50),
+			retry_until_open(Tries - 1)
+	end
+.
+
+%% ---------------------------------------------------------------------
+%% /healthz and /metrics
+%% ---------------------------------------------------------------------
+
+health_and_metrics()
+->
+	with(#{}, fun default_pages/0),
+	with(#{health => false, metrics => true}, fun metrics/0),
+	with(#{metrics => true, auth => [{"/metrics", ["secret"]}]}, fun metrics_auth/0)
+.
+
+default_pages()
+->
+	?assertMatch({200, _, <<"ok\n">>}, req("GET", "/healthz")),
+	?assertMatch({200, _, <<>>}, req("HEAD", "/healthz")),
+	?assertMatch({405, _, _}, req("POST", "/healthz")),
+	%% Off unless asked for.
+	?assertMatch({404, _, _}, req("GET", "/metrics"))
+.
+
+metrics()
+->
+	?assertMatch({404, _, _}, req("GET", "/healthz")),
+	{200, _, _} = req("GET", "/t/x"),
+	{200, Headers, Body} = req("GET", "/metrics"),
+	?assertEqual(<<"text/plain; version=0.0.4; charset=utf-8">>, header("content-type", Headers)),
+	[?assertNotEqual(nomatch, binary:match(Body, Name)) || Name <- [
+		<<"# TYPE twbs_requests_total counter">>,
+		<<"twbs_requests_total{class=\"2xx\"} ">>,
+		<<"twbs_requests_total{class=\"4xx\"} ">>,
+		<<"twbs_request_duration_seconds_count ">>,
+		<<"twbs_response_bytes_total ">>,
+		<<"twbs_rate_limited_total ">>,
+		<<"twbs_handler_timeouts_total ">>,
+		<<"twbs_open_connections 1\n">>]]
+.
+
+metrics_auth()
+->
+	?assertMatch({401, _, _}, req("GET", "/metrics")),
+	?assertMatch({200, _, _}, req("GET", "/metrics", [?SECRET]))
+.
+
+%% ---------------------------------------------------------------------
+%% Certificate reload
+%% ---------------------------------------------------------------------
+
+certificates()
+->
+	{ok, _} = application:ensure_all_started(ssl),
+	?assertEqual({error, not_running}, twbs:reload_certificates()),
+	with(#{}, fun no_https/0),
+	Live = twbs_test_lib:make_certs(twbs_test_lib:tmp_dir()),
+	Renewed = twbs_test_lib:make_certs(twbs_test_lib:tmp_dir()),
+	with(#{https => Live#{port => twbs_test_lib:tls_port()}}, fun reload/2, [Live, Renewed])
+.
+
+no_https() -> ?assertEqual({error, no_https}, twbs:reload_certificates()).
+
+reload(Live = #{keyfile := KeyFile}, Renewed)
+->
+	First = server_cert(),
+	replace_files(Live, Renewed),
+	?assertEqual(First, server_cert()),
+	?assertEqual(ok, twbs:reload_certificates()),
+	Second = server_cert(),
+	?assertNotEqual(First, Second),
+	%% A broken key file is refused, and the old certificate stays.
+	{ok, Key} = file:read_file(KeyFile),
+	ok = file:write_file(KeyFile, <<"not a key">>),
+	?assertEqual({error, {bad_certificate_file, KeyFile}}, twbs:reload_certificates()),
+	ok = file:write_file(KeyFile, Key),
+	%% The watcher: stamps that don't match the files make it reload.
+	replace_files(Live, twbs_test_lib:make_certs(twbs_test_lib:tmp_dir())),
+	twbs ! {check_certs, []},
+	_ = sys:get_state(twbs),
+	?assertNotEqual(Second, server_cert())
+.
+
+replace_files(Live, New)
+->
+	_ = [{ok, _} = file:copy(maps:get(Key, New), maps:get(Key, Live)) || Key <- [certfile, keyfile, cacertfile]],
+	ok
+.
+
+server_cert()
+->
+	{ok, Sock} = ssl:connect("localhost", twbs_test_lib:tls_port(), [{verify, verify_none}, binary, {active, false}]),
+	{ok, Der} = ssl:peercert(Sock),
+	ok = ssl:close(Sock),
+	Der
+.
+
+%% ---------------------------------------------------------------------
+%% gzip for handler answers
+%% ---------------------------------------------------------------------
+
+gzip()
+->
+	{200, Headers, Body} = req("GET", "/t/big", [{"Accept-Encoding", "gzip, deflate"}]),
+	?assertEqual(<<"gzip">>, header("content-encoding", Headers)),
+	?assertEqual(<<"Accept-Encoding">>, header("vary", Headers)),
+	?assertEqual(<<"W/\"v1\"">>, header("etag", Headers)),
+	{200, PlainHeaders, Plain} = req("GET", "/t/big"),
+	?assertEqual(Plain, zlib:gunzip(Body)),
+	?assertEqual(undefined, header("content-encoding", PlainHeaders)),
+	?assertEqual(<<"\"v1\"">>, header("etag", PlainHeaders)),
+	%% Small answers aren't worth it.
+	{200, SmallHeaders, _} = req("GET", "/t/x", [{"Accept-Encoding", "gzip"}]),
+	?assertEqual(undefined, header("content-encoding", SmallHeaders))
+.
+
+no_gzip()
+->
+	{200, Headers, _} = req("GET", "/t/big", [{"Accept-Encoding", "gzip"}]),
+	?assertEqual(undefined, header("content-encoding", Headers))
+.
+
+%% ---------------------------------------------------------------------
+%% Streams and Server-Sent Events
+%% ---------------------------------------------------------------------
+
+streams()
+->
+	{200, Headers, Body} = req("GET", "/t/stream"),
+	?assertEqual(<<"chunked">>, header("transfer-encoding", Headers)),
+	?assertEqual(undefined, header("content-length", Headers)),
+	?assertEqual(<<"4\r\none \r\n9\r\ntwo three\r\n0\r\n\r\n">>, Body),
+	%% HTTP/1.0 has no chunks: the body ends with the connection.
+	{200, OldHeaders, OldBody} = raw(<<"GET /t/stream HTTP/1.0\r\n\r\n">>),
+	?assertEqual(undefined, header("transfer-encoding", OldHeaders)),
+	?assertEqual(<<"one two three">>, OldBody),
+	?assertMatch({200, _, <<>>}, req("HEAD", "/t/stream")),
+	%% A producer that crashes cuts the body short: no closing chunk.
+	{200, _, Cut} = req("GET", "/t/stream_crash"),
+	?assertEqual(<<"7\r\npartial\r\n">>, Cut),
+	%% The connection stays open for the next request.
+	Two = <<"GET /t/stream HTTP/1.1\r\nHost: x\r\n\r\nGET /t/frame HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>,
+	{200, _, Both} = raw(Two),
+	?assertMatch({_, _}, binary:match(Both, <<"0\r\n\r\nHTTP/1.1 200 OK\r\n">>))
+.
+
+events()
+->
+	{200, Headers, Body} = req("GET", "/t/events"),
+	?assertEqual(<<"text/event-stream">>, header("content-type", Headers)),
+	?assertEqual(<<"no-store">>, header("cache-control", Headers)),
+	Expected = <<": hello\n\ndata: plain\n\nid: 7\nevent: updatex\nretry: 500\ndata: a\ndata: b\n\n">>,
+	?assertEqual(Expected, dechunk(Body))
+.
+
+%% Both kinds of producer end at once when the server stops, well inside
+%% drain_timeout (3 s).
+stopping_streams()
+->
+	{ok, _} = twbs:start(#{port => twbs_test_lib:port(), docroot => twbs_test_lib:tmp_dir(), routes => ?ROUTES}),
+	Wait = open_stream("/t/wait", <<"waiting">>),
+	Poll = open_stream("/t/poll", <<"polling">>),
+	Started = erlang:monotonic_time(millisecond),
+	ok = twbs:stop(),
+	?assert(erlang:monotonic_time(millisecond) - Started < 2000),
+	?assertMatch({_, _}, binary:match(read_closed(Wait, <<>>), <<"data: bye">>)),
+	?assertMatch({_, _}, binary:match(read_closed(Poll, <<>>), <<"data: bye">>))
+.
+
+%% A socket whose stream has started: First has arrived.
+open_stream(Path, First)
+->
+	Sock = twbs_test_lib:open(),
+	ok = twbs_test_lib:send_req(Sock, "GET", Path, []),
+	_ = read_until(Sock, First, <<>>),
+	Sock
+.
+
+read_until(Sock, Part, Acc)
+->
+	case binary:match(Acc, Part) of
+		nomatch
+		->
+			{ok, Data} = gen_tcp:recv(Sock, 0, 5000),
+			read_until(Sock, Part, <<Acc/binary, Data/binary>>);
+		_ -> Acc
+	end
+.
+
+read_closed(Sock, Acc)
+->
+	case gen_tcp:recv(Sock, 0, 5000) of
+		{ok, Data} -> read_closed(Sock, <<Acc/binary, Data/binary>>);
+		{error, _} -> Acc
+	end
+.
+
+dechunk(Body)
+->
+	[SizeLine, Rest] = binary:split(Body, <<"\r\n">>),
+	case binary_to_integer(SizeLine, 16) of
+		0 -> <<>>;
+		Size
+		->
+			<<Chunk:Size/binary, "\r\n", More/binary>> = Rest,
+			<<Chunk/binary, (dechunk(More))/binary>>
+	end
+.
+
+%% ---------------------------------------------------------------------
+%% WebSockets (twbs_test_ws echoes; /t/ws allows 1000-byte messages)
+%% ---------------------------------------------------------------------
+
+websocket()
+->
+	{101, Headers, Sock} = ws_open("/t/ws", []),
+	%% The example key and answer from RFC 6455.
+	?assertEqual(<<"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=">>, header("sec-websocket-accept", Headers)),
+	?assertEqual(<<"Upgrade">>, header("connection", Headers)),
+	?assertEqual({1, <<"hello">>}, ws_recv(Sock)),
+	ok = ws_send(Sock, 1, <<"héllo"/utf8>>),
+	?assertEqual({1, <<"héllo"/utf8>>}, ws_recv(Sock)),
+	ok = ws_send(Sock, 2, <<0, 1, 2>>),
+	?assertEqual({2, <<0, 1, 2>>}, ws_recv(Sock)),
+	ok = ws_send(Sock, 9, <<"are you there">>),
+	?assertEqual({10, <<"are you there">>}, ws_recv(Sock)),
+	%% A message in two fragments, a ping between them.
+	ok = gen_tcp:send(Sock, [<<0:1, 0:3, 2:4, 1:1, 2:7, 0:32>>, <<"ab">>]),
+	ok = ws_send(Sock, 9, <<>>),
+	ok = gen_tcp:send(Sock, [<<1:1, 0:3, 0:4, 1:1, 2:7, 0:32>>, <<"cd">>]),
+	?assertEqual({10, <<>>}, ws_recv(Sock)),
+	?assertEqual({2, <<"abcd">>}, ws_recv(Sock)),
+	%% Other processes reach the client through handle_info/2.
+	twbs_test_ws ! {say, <<"news">>},
+	?assertEqual({1, <<"news">>}, ws_recv(Sock)),
+	?assertEqual({2, <<"news">>}, ws_recv(Sock)),
+	%% The client closes; the server answers with the same code.
+	register(twbs_test_ws_watcher, self()),
+	try
+		ok = ws_send(Sock, 8, <<1000:16>>),
+		?assertEqual({8, <<1000:16>>}, ws_recv(Sock)),
+		?assertEqual(closed, ws_recv(Sock)),
+		?assertEqual({remote, 1000}, terminated())
+	after
+		unregister(twbs_test_ws_watcher)
+	end
+.
+
+terminated()
+->
+	receive
+		{ws_terminated, Reason} -> Reason
+	after 2000 -> timeout
+	end
+.
+
+websocket_errors()
+->
+	?assertEqual(1000, close_code({frame, 1, <<"stop">>})),
+	?assertEqual(1009, close_code({frame, 2, binary:copy(<<"x">>, 1001)})),
+	?assertEqual(1007, close_code({frame, 1, <<255, 254>>})),
+	?assertEqual(1011, close_code({frame, 1, <<"crash">>})),
+	%% Frames from a client must be masked.
+	?assertEqual(1002, close_code({raw, <<1:1, 0:3, 1:4, 0:1, 2:7, "hi">>})),
+	%% A continuation with no message to continue.
+	?assertEqual(1002, close_code({raw, [<<1:1, 0:3, 0:4, 1:1, 1:7, 0:32>>, "x"]}))
+.
+
+%% The close code the server sends, on a new WebSocket, after a masked
+%% frame or raw bytes.
+close_code(Send)
+->
+	{101, _, Sock} = ws_open("/t/ws", []),
+	{1, <<"hello">>} = ws_recv(Sock),
+	ok = send(Sock, Send),
+	{8, <<Code:16, _/binary>>} = ws_recv(Sock),
+	ok = gen_tcp:close(Sock),
+	Code
+.
+
+send(Sock, {frame, Op, Payload}) -> ws_send(Sock, Op, Payload);
+send(Sock, {raw, Bytes}) -> gen_tcp:send(Sock, Bytes).
+
+websocket_handshake()
+->
+	?assertMatch({403, _, _}, ws_open("/t/ws_origin", [{"Origin", "https://evil.test"}])),
+	?assertMatch({101, _, _}, ws_open("/t/ws_origin", [{"Origin", "https://OK.test"}])),
+	%% No Origin: not a browser.
+	?assertMatch({101, _, _}, ws_open("/t/ws_origin", [])),
+	{426, Headers, _} = ws_open("/t/ws", [{"Sec-WebSocket-Version", "8"}]),
+	?assertEqual(<<"13">>, header("sec-websocket-version", Headers)),
+	?assertMatch({400, _, _}, req("GET", "/t/ws")),
+	?assertMatch({400, _, _}, ws_open("/t/ws", [{"Sec-WebSocket-Key", "short"}])),
+	Head = [{"Connection", "Upgrade"}, {"Upgrade", "websocket"}, {"Sec-WebSocket-Version", "13"}],
+	?assertMatch({400, _, _}, req("HEAD", "/t/ws", [{"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="} | Head]))
+.
+
+websocket_stop()
+->
+	{ok, _} = twbs:start(#{port => twbs_test_lib:port(), docroot => twbs_test_lib:tmp_dir(), routes => ?ROUTES}),
+	{101, _, Sock} = ws_open("/t/ws", []),
+	{1, <<"hello">>} = ws_recv(Sock),
+	Stopper = spawn(twbs, stop, []),
+	?assertMatch({8, <<1001:16, _/binary>>}, ws_recv(Sock)),
+	ok = ws_send(Sock, 8, <<1001:16>>),
+	?assertEqual(closed, ws_recv(Sock)),
+	Ref = monitor(process, Stopper),
+	receive
+		{'DOWN', Ref, process, Stopper, _} -> ok
+	after 5000 -> error(stop_timeout)
+	end,
+	?assertEqual(undefined, whereis(twbs))
+.
+
+%% ---------------------------------------------------------------------
+%% Uploads: bodies up to 1000 bytes in memory, up to 100000 in a file.
+%% ---------------------------------------------------------------------
+
+upload_options() -> #{limits => #{max_body => 1000, max_upload => 100000}, auth => [{"/t/upload", ["secret"]}]}.
+
+uploads()
+->
+	Before = upload_files(),
+	Big = binary:copy(<<"0123456789">>, 3000),
+	Form = form([{<<"title">>, none, <<"Hello">>}, {<<"file">>, <<"a.bin">>, Big}]),
+	{200, _, Small} = req("POST", "/t/upload", [?SECRET, ?FORM], form([{<<"f">>, <<"s.txt">>, <<"small">>}])),
+	?assertMatch(
+		#{<<"body_file">> := null, <<"parts">> := [#{<<"filename">> := <<"s.txt">>, <<"in_file">> := false}]},
+		json(Small)),
+	{200, _, Spooled} = req("POST", "/t/upload", [?SECRET, ?FORM], Form),
+	#{<<"body_file">> := Size, <<"body_size">> := 0, <<"parts">> := [Title, File]} = json(Spooled),
+	?assertEqual(byte_size(Form), Size),
+	?assertMatch(#{<<"name">> := <<"title">>, <<"head">> := <<"Hello">>, <<"in_file">> := false}, Title),
+	?assertMatch(#{<<"filename">> := <<"a.bin">>, <<"size">> := 30000, <<"in_file">> := true}, File),
+	?assertMatch(#{<<"type">> := <<"application/octet-stream">>}, File),
+	?assertMatch({413, _, _}, req("POST", "/t/upload", [?SECRET, ?FORM], binary:copy(<<"x">>, 100001))),
+	?assertMatch({401, _, _}, req("POST", "/t/upload", [?FORM], Form)),
+	?assertMatch({413, _, _}, req("POST", "/index.html", [?FORM], Form)),
+	Short = [?SECRET, ?FORM, {"Content-Length", "20000"}],
+	{200, _, Cut} = req("POST", "/t/upload", Short, binary:part(Form, 0, 20000)),
+	?assertMatch(#{<<"parts">> := <<"incomplete">>}, json(Cut)),
+	%% Form data in a body_file is validated too.
+	BigForm = form([{<<"title">>, none, <<"Big">>}, {<<"file">>, <<"b.bin">>, Big}]),
+	{200, _, Checked} = req("POST", "/t/forms", [?FORM], BigForm),
+	?assertMatch(#{<<"form">> := #{<<"title">> := <<"Big">>, <<"file">> := <<"b.bin">>}}, json(Checked)),
+	?assertMatch(#{<<"parts">> := 2}, json(Checked)),
+	%% Expect: 100-continue: the 401 comes before the body is sent.
+	Sock = twbs_test_lib:open(),
+	Head = [{"Expect", "100-continue"}, ?FORM, {"Content-Length", integer_to_list(byte_size(Form))}],
+	ok = twbs_test_lib:send_req(Sock, "POST", "/t/upload", Head),
+	?assertMatch({401, _, _}, twbs_test_lib:recv_response(Sock)),
+	ok = gen_tcp:close(Sock),
+	%% Every file was removed after its answer.
+	?assertEqual(Before, upload_files())
+.
+
+%% Files named upload_* that nobody touched for over an hour are removed
+%% at start; newer ones, and other files, stay.
+upload_dir()
+->
+	Dir = twbs_test_lib:tmp_dir(),
+	Old = erlang:system_time(second) - 7200,
+	[Stale, StalePart, Other] = [old_file(Dir, Name, Old) || Name <- ["upload_1", "upload_1.part1", "keep.txt"]],
+	Fresh = twbs_test_lib:write_file(Dir, "upload_2", <<"new">>),
+	with(maps:put(upload_dir, Dir, upload_options()), fun upload_dir/5, [Dir, Stale, StalePart, Other, Fresh]),
+	?assertEqual({error, {bad_option, upload_dir}}, twbs:start(#{upload_dir => 42}))
+.
+
+upload_dir(Dir, Stale, StalePart, Other, Fresh)
+->
+	_ = sys:get_state(twbs),
+	?assertEqual([false, false, true, true], [filelib:is_regular(File) || File <- [Stale, StalePart, Other, Fresh]]),
+	Form = form([{<<"file">>, <<"a.bin">>, binary:copy(<<"x">>, 5000)}]),
+	{200, _, Body} = req("POST", "/t/upload", [?SECRET, ?FORM], Form),
+	#{<<"body_dir">> := Used} = json(Body),
+	?assertEqual(string:lowercase(unicode:characters_to_binary(Dir)), string:lowercase(Used))
+.
+
+old_file(Dir, Name, Time)
+->
+	File = twbs_test_lib:write_file(Dir, Name, <<"old">>),
+	ok = file:change_time(File, calendar:system_time_to_local_time(Time, second)),
+	File
+.
+
+upload_files()
+->
+	Base = os:getenv("TEMP", os:getenv("TMPDIR", "/tmp")),
+	lists:sort(filelib:wildcard(filename:join([Base, "twbs_uploads", "*"])))
+.
+
+multipart()
+->
+	Type = <<"multipart/form-data; boundary=\"a b\"">>,
+	Body = <<"preamble\r\n--a b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--a b  \r\n",
+		"Content-Disposition: form-data; name=\"y\"; filename=\"y.txt\"\r\nContent-Type: text/csv\r\n\r\n",
+		"a,b\r\n\r\n--a b--\r\nepilogue">>,
+	{ok, [X, Y]} = twbs_multipart:parse(Type, Body),
+	?assertMatch(#{name := <<"x">>, content_type := <<"text/plain">>, body := <<"1">>}, X),
+	?assertEqual(false, maps:is_key(filename, X)),
+	?assertMatch(#{name := <<"y">>, filename := <<"y.txt">>, content_type := <<"text/csv">>, body := <<"a,b\r\n">>}, Y),
+	?assertEqual({ok, []}, twbs_multipart:parse(<<"multipart/form-data; boundary=q">>, <<"--q--\r\n">>)),
+	?assertEqual({error, incomplete}, twbs_multipart:parse(Type, binary:part(Body, 0, 60))),
+	?assertEqual({error, not_multipart}, twbs_multipart:parse(<<"text/plain">>, Body)),
+	?assertEqual({error, not_multipart}, twbs_multipart:parse(<<"multipart/form-data">>, Body)),
+	Req = #{headers => [{<<"content-type">>, Type}], body => Body},
+	?assertMatch({ok, [_, _]}, twbs_multipart:parse(Req))
+.
+
+%% The file is read 65536 bytes at a time; the delimiter after the file
+%% part starts 3 bytes before the end of the first read.
+multipart_file()
+->
+	Head = <<"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f.bin\"\r\n\r\n">>,
+	Data = crypto:strong_rand_bytes(65536 - 3 - byte_size(Head)),
+	Body = <<Head/binary, Data/binary, "\r\n--B\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nv\r\n--B--\r\n">>,
+	File = twbs_test_lib:write_file(twbs_test_lib:tmp_dir(), "body", Body),
+	Req = #{headers => [{<<"content-type">>, <<"multipart/form-data; boundary=B">>}], body => <<>>, body_file => File},
+	{ok, [F, N]} = twbs_multipart:parse(Req),
+	#{body := {file, PartFile, Size}} = F,
+	?assertEqual(byte_size(Data), Size),
+	?assertEqual({ok, Data}, file:read_file(PartFile)),
+	?assertMatch(#{name := <<"n">>, body := <<"v">>}, N),
+	%% Cut short: the part files made so far are removed.
+	ok = file:delete(PartFile),
+	ok = file:write_file(File, binary:part(Body, 0, byte_size(Body) - 10)),
+	?assertEqual({error, incomplete}, twbs_multipart:parse(Req)),
+	?assertEqual(false, filelib:is_regular(PartFile))
+.
+
+%% ---------------------------------------------------------------------
+%% Answers against the handler's OpenAPI description
+%% ---------------------------------------------------------------------
+
+response_checks()
+->
+	Json = [{"Content-Type", "application/json"}],
+	?assertEqual(ok, check({200, Json, <<"{\"ok\":true}">>})),
+	?assertMatch({mismatch, [#{in := body}]}, check({200, Json, <<"{\"ok\":\"yes\"}">>})),
+	?assertMatch({mismatch, [#{in := body}]}, check({200, Json, <<"{\"ok\":">>})),
+	?assertMatch({mismatch, [#{in := header}]}, check({200, [{"Content-Type", "text/plain"}], <<"ok">>})),
+	?assertEqual(ok, check({404, Json, <<"{}">>})),
+	?assertMatch({mismatch, [#{in := status}]}, check({500, Json, <<"{}">>})),
+	?assertEqual(ok, check({200, [], {stream, fun twbs:send_chunk/2}})),
+	%% Paths and methods the description doesn't list aren't checked.
+	Unlisted = #{method => 'GET', path_info => [<<"nope">>]},
+	?assertEqual(ok, twbs_validate:response(twbs_test_handler, Unlisted, {500, [], <<>>}))
+.
+
+check(Response)
+->
+	twbs_validate:response(twbs_test_handler, #{method => 'GET', path_info => [<<"answers">>, <<"a">>]}, Response)
+.
+
+response_logged()
+->
+	ok = twbs_test_lib:capture_logs(),
+	try
+		?assertMatch({200, _, <<"{\"ok\":true}">>}, req("GET", "/t/answers/good")),
+		%% Answered as the handler meant it, and logged.
+		?assertMatch({200, _, <<"{\"ok\":\"yes\"}">>}, req("GET", "/t/answers/bad")),
+		?assertMatch({warning, _}, twbs_test_lib:logged(<<"/t/answers/bad with 200">>, 2000)),
+		?assertMatch({503, _, _}, req("GET", "/t/answers/down")),
+		?assertMatch({warning, _}, twbs_test_lib:logged(<<"/t/answers/down with 503">>, 2000)),
+		?assertEqual(timeout, twbs_test_lib:logged(<<"/t/answers/good">>, 200))
+	after
+		twbs_test_lib:stop_capture()
+	end
+.
