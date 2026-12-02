@@ -3,7 +3,8 @@
 %% Development tasks, from an Erlang shell started in the project folder:
 %%
 %%   erl -pa ebin -pa test
-%%   twbs_dev:build().       % compile src/ and test/ (the Emakefile)
+%%   twbs_dev:build().       % compile src/ and test/ (the Emakefile), and
+%%                           % write ebin/twbs.app from src/twbs.app.src
 %%   twbs_dev:test().        % every EUnit suite in test/
 %%   twbs_dev:dialyzer().    % type check src/; builds .dialyzer.plt the first time
 %%
@@ -31,7 +32,19 @@ build()
 	ok = file:set_cwd("home/makefile"),
 	Result = make:all([load]),
 	ok = file:set_cwd(Cwd),
+	ok = write_app_file(),
 	Result
+.
+
+%% ebin/twbs.app: src/twbs.app.src with the modules filled in, as rebar3
+%% does it, so the two builds share one description of the app.
+write_app_file()
+->
+	{ok, [{application, twbs, Props}]} = file:consult("src/twbs.app.src"),
+	Modules = lists:sort([list_to_atom(filename:basename(File, ".erl")) || File <- filelib:wildcard("src/*.erl")]),
+	App = {application, twbs, lists:keystore(modules, 1, Props, {modules, Modules})},
+	Text = io_lib:format("%% Written by twbs_dev:build() from src/twbs.app.src: change that one.~n~n~p.~n", [App]),
+	file:write_file("ebin/twbs.app", Text)
 .
 
 %% Runs the suites, then removes the twbs_test_* folders they made in the

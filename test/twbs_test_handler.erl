@@ -36,9 +36,26 @@ handle(Req = #{path_info := [<<"ws_origin">>]})
 handle(#{path_info := [<<"answers">>, <<"good">>]}) -> {200, ?JSON, <<"{\"ok\":true}">>};
 handle(#{path_info := [<<"answers">>, <<"bad">>]}) -> {200, ?JSON, <<"{\"ok\":\"yes\"}">>};
 handle(#{path_info := [<<"answers">>, <<"down">>]}) -> {503, ?JSON, <<"{}">>};
+%% Sessions: GET shows it (and the CSRF token, when there is one), POST
+%% sets it to the JSON body, DELETE clears it.
+handle(Req = #{method := 'GET', path_info := [<<"session">>]})
+->
+	Out = #{session => twbs_session:get(Req), csrf => maps:get(csrf_token, Req, null)},
+	{200, ?JSON, json:encode(Out)}
+;
+handle(Req = #{method := 'POST', path_info := [<<"session">>], body := Body})
+->
+	case decode(Body) of
+		{ok, Data} when is_map(Data) -> twbs_session:put(Req, Data, {200, ?JSON, <<"{}">>});
+		_ -> {400, ?JSON, <<"{}">>}
+	end
+;
+handle(Req = #{method := 'DELETE', path_info := [<<"session">>]}) -> twbs_session:clear(Req, {204, [], <<>>});
+%% Form values are the client's bytes, not always UTF-8: text/1 them for JSON.
 handle(Req = #{path_info := [<<"forms">>]})
 ->
-	Out = #{form => maps:get(form, Req, none), parts => length(maps:get(parts, Req, []))},
+	Form = maps:from_list([{text(Name), safe(Value)} || {Name, Value} <- maps:to_list(maps:get(form, Req, #{}))]),
+	Out = #{form => Form, parts => length(maps:get(parts, Req, []))},
 	{200, ?JSON, json:encode(Out)}
 ;
 handle(Req = #{path_info := [<<"upload">>]})
@@ -61,6 +78,7 @@ handle(Req)
 		params => maps:get(params, Req, none),
 		json => maps:get(json, Req, none),
 		client => list_to_binary(inet:ntoa(maps:get(client, Req))),
+		bindings => maps:get(bindings, Req, #{}),
 		scheme => maps:get(scheme, Req)},
 	{200, [{"Content-Type", "application/json"}], json:encode(Out)}
 .
@@ -99,6 +117,19 @@ text(Bytes)
 
 file_size(none) -> null;
 file_size(File) -> filelib:file_size(File).
+
+safe(Value) when is_binary(Value) -> text(Value);
+safe(Values) when is_list(Values) -> [safe(Value) || Value <- Values];
+safe(Value) -> Value.
+
+decode(Body)
+->
+	try
+		{ok, json:decode(Body)}
+	catch
+		_:_ -> error
+	end
+.
 
 file_dir(none) -> null;
 file_dir(File) -> unicode:characters_to_binary(filename:dirname(File)).

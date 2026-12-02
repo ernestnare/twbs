@@ -1,5 +1,7 @@
 # twbs
 
+[![CI](https://github.com/ernestnare/twbs/actions/workflows/ci.yml/badge.svg)](https://github.com/ernestnare/twbs/actions/workflows/ci.yml)
+
 A small HTTP/1.1 and HTTPS web server in plain Erlang/OTP, with no
 dependencies outside OTP. It serves static files and routes requests to
 handler modules you write. It also comes with:
@@ -8,22 +10,26 @@ handler modules you write. It also comes with:
   handlers, served at `/openapi.json` with Swagger UI at `/docs`.
   Requests can be checked against the description, and so can handlers'
   answers.
+- **Routing**: path parameters (`/users/:id`), virtual hosts, and
+  middleware for your own steps in the request pipeline.
 - **Security**: bearer-token auth, CORS, security headers, HSTS, rate
   limits (failed logins included), per-client connection limits, and
   support for running behind a reverse proxy.
+- **Web apps**: cookies, signed cookie sessions, and CSRF protection.
 - **Streaming**: chunked responses, Server-Sent Events, WebSockets, and
   large uploads written to disk, with `multipart/form-data` parsing.
-- **Operations**: `/healthz`, `/metrics` for Prometheus, an access log,
-  certificate reload without a restart, a graceful stop, and an OTP
-  application with a supervisor.
+- **Operations**: `/healthz`, `/metrics` for Prometheus, events for
+  monitoring, request IDs, an access log in text or JSON, cache rules for
+  static files, changing options and certificates without a restart, a
+  graceful stop, and an OTP application with a supervisor.
 
 There's no HTTP/2: put nginx or Caddy in front if you need it (see
 [Behind a reverse proxy](#behind-a-reverse-proxy)).
 
 ## Requirements
 
-Erlang/OTP 28. Everything is tested on Windows 11, and nothing in the code
-is Windows-only.
+Erlang/OTP 27 or 28. CI tests both on Linux, Windows and macOS. Nothing
+else is needed: rebar3 is optional.
 
 ## Quick start
 
@@ -43,24 +49,62 @@ erl -pa ebin
 1> twbs:start().
 twbs listening on http://127.0.0.1:8080/
 twbs listening on http://[::1]:8080/
-twbs serving c:/.../www
+twbs serving c:/.../priv/www
 {ok,<0.90.0>}
 2> twbs:add_route("/demo", twbs_demo).
 ok
 ```
 
-Open http://localhost:8080/ for the files in `www/`, and
+Open http://localhost:8080/ for the files in `priv/www/`, and
 http://localhost:8080/demo for the example handler. `twbs:stop()` stops
 the server.
 
 By default it listens on loopback only. `twbs:start(#{ip => any})` opens it
 to the network.
 
+### With rebar3
+
+twbs is also a standard rebar3 project:
+
+```powershell
+rebar3 compile
+rebar3 eunit
+rebar3 shell
+```
+
+`rebar3 shell` starts the `twbs` application with `config/sys.config`.
+To use twbs from another rebar3 project, add it to that project's
+`rebar.config`:
+
+```erlang
+{deps, [{twbs, {git, "https://github.com/ernestnare/twbs.git", {branch, "main"}}}]}.
+```
+
+To deploy, build a release:
+
+- **Linux or macOS:** `rebar3 release` builds one in `_build/default/rel/twbs`
+  that uses the machine's own Erlang. Start it with `bin/twbs foreground`,
+  or `bin/twbs daemon` in the background.
+- **Windows, or a machine without Erlang:** use `rebar3 as prod release`,
+  which puts ERTS inside the release (`_build/prod/rel/twbs`). On Windows
+  the release must carry its own ERTS: the start script takes the release
+  root from where ERTS is. `bin\twbs.cmd install` then `bin\twbs.cmd start`
+  runs it as a Windows service (administrator rights needed), and
+  `bin\twbs.cmd console` runs it in a werl window.
+
+The release's `sys.config` comes from `config/sys.config`. Relative paths
+in it (`log/`, `data/`) are taken from the folder the node starts in, so
+give absolute ones for a service.
+
+The app's metadata lives in `src/twbs.app.src`. Both builds turn it into
+`ebin/twbs.app`: rebar3 under `_build`, and `twbs_dev:build()` in the
+project folder.
+
 ## Running it as an application
 
 `twbs_app` starts a supervisor (`twbs_sup`) with the server and the
 example users API. The settings come from the `twbs` application
-environment: the defaults are in `ebin/twbs.app`, and
+environment: the defaults are in `src/twbs.app.src`, and
 `config/sys.config` overrides them.
 
 ```powershell
@@ -76,7 +120,7 @@ curl.exe -H "Authorization: Bearer pick-a-long-random-token" http://localhost:80
 
 Everything under `/api` needs that token. Without `TWBS_API_TOKENS`, every
 `/api` request gets 401. Run it from the project folder, as relative paths
-(certificates, `www`, `log`, `data`) are taken from there.
+(certificates, `log`, `data`) are taken from there.
 
 ## Handlers
 
@@ -100,7 +144,11 @@ twbs:add_route("/hello", hello).    % GET /hello/Ada -> Hello, Ada!
 ```
 
 A route covers its path and everything under it. The rest of the path
-comes in `path_info`, already decoded. The request map holds:
+comes in `path_info`, already decoded. A route can have parameters:
+`/users/:id/posts` matches `/users/7/posts`, and the handler finds
+`#{<<"id">> => <<"7">>}` in `bindings`. Of the routes that fit, the longest
+wins, and of two as long, the one with more literal segments (`/users/me`
+beats `/users/:id`). The request map holds:
 
 | Key | Example |
 |---|---|
@@ -116,6 +164,9 @@ comes in `path_info`, already decoded. The request map holds:
 | `params`, `json` | after OpenAPI validation: checked parameters, decoded JSON body |
 | `form`, `parts` | after OpenAPI validation of form data: the fields, and the parts |
 | `body_file` | for uploads over `max_body`: the file the body is in |
+| `bindings` | the route's `:name` segments |
+| `request_id` | the client's or proxy's `X-Request-Id` if it is sane, else a new one; also sent back |
+| `session`, `csrf_token` | with the `session` and `csrf` options |
 
 A handler that crashes, returns something else, or takes longer than
 `handler_timeout` gets the client a 500 or 504, and the error is logged.
@@ -165,6 +216,72 @@ gets as `body_file`. `twbs_multipart:parse(Req)` reads form data from
 either kind. Move or read the files in `handle/1`, because they are deleted
 once it answers.
 
+### Cookies, sessions and CSRF
+
+`twbs_cookie` reads cookies and builds `Set-Cookie` headers, with
+`HttpOnly`, `SameSite=Lax` and `Path=/` unless you say otherwise:
+
+```erlang
+Theme = twbs_cookie:get(<<"theme">>, Req, <<"light">>),
+{200, [twbs_cookie:set("theme", "dark", #{max_age => 31536000}) | Headers], Body}
+```
+
+Sessions live in a cookie signed with HMAC-SHA256, so the server stores
+nothing and they survive restarts. They need a `secret` of at least 32
+bytes, which is best kept out of your files:
+
+```erlang
+twbs:start(#{secret => {env, "TWBS_SECRET"}, session => #{max_age => 86400}, csrf => true}).
+```
+
+```erlang
+Session = twbs_session:get(Req),
+twbs_session:put(Req, Session#{<<"user">> => 42}, {200, Headers, Body})
+```
+
+A session is signed, not encrypted: the browser can read it but not change
+it. With `csrf => true`, every request has a `csrf_token`. Put it in a form's
+hidden `_csrf` field, or send it in an `X-CSRF-Token` header. A POST, PUT,
+PATCH or DELETE that carries cookies without the right token gets 403. See
+`src/twbs_session.erl` and `src/twbs_csrf.erl`.
+
+### Middleware
+
+Your own steps in the pipeline, for example tracing, your own auth, or
+headers on every answer:
+
+```erlang
+-module(powered_by).
+-behaviour(twbs_middleware).
+-export([response/3]).
+
+response(_Req, {Status, Headers, Body}, _Opts) -> {Status, [{"X-Powered-By", "twbs"} | Headers], Body}.
+```
+
+```erlang
+twbs:start(#{middleware => [powered_by, {my_auth, #{realm => "admin"}}]}).
+```
+
+`request(Req, Opts)` returns `{continue, Req}` or `{stop, Response}`, and
+`response(Req, Response, Opts)` returns the response. Requests pass
+through the middleware in order and answers come back in reverse. They
+run before auth, so a middleware that rewrites the path can't get round
+an auth prefix. See `src/twbs_middleware.erl`.
+
+### Virtual hosts
+
+```erlang
+twbs:start(#{hosts => #{
+	"api.example.com" => #{routes => [{"/v1", api_v1}], auth => [{"/", {env, "API_TOKENS"}}]},
+	"*.example.com" => #{docroot => "sites/www"}}}).
+```
+
+A request whose `Host` matches an entry uses that entry's `routes`,
+`docroot`, `auth` and `cache_control`. An exact name wins over a `*.`
+pattern, and a longer pattern over a shorter one. Anything an entry leaves
+out, and every other host, uses the top-level options. `twbs:add_route/3`
+and `twbs:routes/1` take a host.
+
 ## OpenAPI
 
 A handler that exports `openapi/0` describes its paths, relative to its
@@ -188,8 +305,9 @@ against the description before the handler sees them, and get 400, 415
 or 422 when they don't fit. That covers JSON bodies and
 `multipart/form-data`: the form's fields are checked as an object, with
 text turned into the type each property wants (`"3"` becomes `3` for an
-integer), and a file counting as its filename. With `validate_responses`, answers that don't
-match are logged. The details are in `src/twbs_validate.erl`.
+integer), and a file counting as its filename. With `validate_responses`,
+answers that don't match are logged. The details are in
+`src/twbs_validate.erl`.
 
 ## HTTPS
 
@@ -219,7 +337,7 @@ go in `config/sys.config`.
 |---|---|---|
 | `port` | `8080` | plain HTTP port; `false` for HTTPS only |
 | `ip` | `loopback` | `any`, or an address |
-| `docroot` | `www` | static files |
+| `docroot` | `priv/www` | static files |
 | `https` | none | `#{port, certfile, keyfile, cacertfile, password}` |
 | `redirect` | `false` | send HTTP to HTTPS |
 | `routes` | `[]` | `[{"/path", Module}]` |
@@ -234,6 +352,15 @@ go in `config/sys.config`.
 | `trusted_proxies` | `[]` | proxies whose X-Forwarded-For/-Proto are believed |
 | `rate_limit` | `false` | `#{requests => 600, per => 60, auth_failures => 10}` |
 | `max_connections` | `1024` | open at once, in all |
+| `acceptors` | `10` | processes accepting connections on each port |
+| `hosts` | `#{}` | virtual hosts, each with its own `routes`, `docroot`, `auth`, `cache_control` |
+| `middleware` | `[]` | `[Module \| {Module, Opts}]` |
+| `secret` | none | at least 32 bytes, or `{env, "VAR"}`; signs sessions and CSRF tokens |
+| `session` | `false` | `#{cookie, max_age, secure, same_site, path}` |
+| `csrf` | `false` | CSRF tokens for cookie-based pages |
+| `file_cache` | `1000` | ms a static file's lookup (and a small file's contents) is trusted before the disk is checked again; `0` checks every time |
+| `cache_control` | `[]` | `[{"/assets/", 31536000}, {"*.woff2", "public, max-age=60"}]` for static files; others get `no-cache` |
+| `log_format` | `text` | `json` for one JSON object per log line |
 | `health` | `true` | `/healthz` |
 | `metrics` | `false` | `/metrics` |
 | `access_log` | `false` | a file, rotated at 10 MB |
@@ -250,6 +377,19 @@ milliseconds.
 A wrong option is caught at start: `{error, {bad_option, Key}}`,
 `{error, {unknown_option, Key}}` and so on.
 
+Options can change while the server runs:
+
+```erlang
+twbs:reconfigure(#{rate_limit => #{requests => 100, per => 60}, metrics => true}).
+```
+
+The changes are merged into the options it started with and checked the
+same way. Then they apply to every connection's next request, without
+closing a socket. Giving `routes` or `hosts` replaces the route table.
+`port`, `ip`, `https`, `redirect` and `acceptors` need a restart. In an OTP
+release, `twbs_app:reload()` applies the application environment as it
+is now.
+
 ## Operations
 
 - **Health**: `GET /healthz` answers 200 `ok`. It's never rate limited.
@@ -258,7 +398,16 @@ A wrong option is caught at start: `{error, {bad_option, Key}}`,
   connections, in Prometheus format. If the server is open to the network,
   put `/metrics` under an `auth` prefix.
 - **Logs**: messages go through `logger`, domain `[twbs]`. Each request is
-  one line in domain `[twbs, access]`, which `access_log` writes to a file.
+  one line in domain `[twbs, access]`, which `access_log` writes to a file:
+  text, or JSON with `log_format => json`. Every request has an ID, sent
+  back as `X-Request-Id` and in its log line.
+- **Events**: `twbs_events:attach/4` hands you request start and stop,
+  handler crashes and timeouts, rate limits and refused connections, the
+  way the telemetry library does (`/metrics` is built on them):
+
+  ```erlang
+  twbs_events:attach(slow_requests, [[twbs, request, stop]], fun my_mod:handle_event/4, #{}).
+  ```
 - **Stopping**: `twbs:stop()` stops accepting connections, gives requests
   in progress `drain_timeout` to finish, and closes WebSockets with code
   1001.
@@ -303,13 +452,51 @@ $env:TWBS_FUZZ_SEED = "7"; $env:TWBS_FUZZ_RUNS = "5000"
 erl -noshell -pa ebin -pa test -eval "eunit:test(twbs_fuzz_tests), halt()"
 ```
 
+### Load and soak tests
+
+`twbs_load` measures throughput and latency for each kind of request
+(static files, handlers, gzip, new connections, 404s, WebSockets), and what
+an idle connection costs:
+
+```powershell
+erl +Q 65536 -noshell -pa ebin -pa test -eval "twbs_load:run(), halt()"
 ```
-src/          the server (twbs, twbs_ws, twbs_multipart, twbs_metrics,
-              twbs_validate, twbs_text), the OTP application and
-              supervisor, and the examples (users_api, twbs_demo)
-test/         EUnit suites (*_tests), their helpers, and twbs_dev
-ebin/         compiled code; twbs.app is written by hand and kept in git
+
+`twbs_load:soak(#{minutes => 30})` runs mixed traffic for a long time,
+including requests that give up halfway. Each minute it prints memory,
+processes, ports and connections, and at the end it checks they all came
+back down. The clients run in the same VM as the server, so the numbers
+are a floor. Use them to compare one version of twbs with the next on the
+same machine. `+Q` gives the VM room for both ends of thousands of idle
+connections.
+
+### CI
+
+`.github/workflows/ci.yml` runs the build, every suite and Dialyzer on
+Ubuntu, Windows and macOS with OTP 27 and 28 for every push and pull
+request. It also runs a short load test on Ubuntu, for numbers from a
+quiet machine. A second job builds with rebar3, runs the suites through
+it, and on Linux starts a release and checks `/healthz`.
+
+```
+src/          twbs (the API and the server process) and its parts:
+                twbs_acceptor, twbs_conn       accepting and reading requests
+                twbs_router, twbs_http         routing and answering
+                twbs_static, twbs_openapi      static files, /openapi.json, /docs
+                twbs_auth, twbs_limits, twbs_cors
+                twbs_validate                  OpenAPI checks
+                twbs_ws, twbs_multipart        WebSockets, form data
+                twbs_cookie, twbs_session, twbs_csrf
+                twbs_middleware, twbs_events, twbs_metrics, twbs_log, twbs_text
+              the OTP application and supervisor (twbs_app, twbs_sup), and
+              the examples (users_api, twbs_demo)
+include/      twbs.hrl, the macros twbs's modules share
+test/         EUnit suites (*_tests), their helpers, twbs_dev, and
+              twbs_load (load and soak tests)
+.github/      the CI workflow
+ebin/         compiled code, and twbs.app (written from src/twbs.app.src)
+rebar.config  the rebar3 build and release
 config/       sys.config, an example configuration
 home/makefile the Emakefile
-www/          static files served by default
+priv/www/     static files served by default
 ```

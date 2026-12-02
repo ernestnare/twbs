@@ -21,7 +21,7 @@
 -define(READ_TIMEOUT, 5000).
 
 %% Crashes the test handler and callback make on purpose.
--define(EXPECTED, [<<"boom">>, <<"not_a_response">>]).
+-define(EXPECTED, [<<"boom">>, <<"not_a_response">>, <<"middleware_boom">>]).
 
 %% Pieces worth putting into a request: framing, encodings, path tricks
 %% and numbers on the edge.
@@ -49,7 +49,13 @@ http()
 		port => twbs_test_lib:port(),
 		docroot => Dir,
 		upload_dir => filename:join(Dir, "uploads"),
-		routes => [{"/t", twbs_test_handler}, {"/demo", twbs_demo}],
+		routes => [{"/t", twbs_test_handler}, {"/demo", twbs_demo}, {"/p/:id/x", twbs_test_handler}],
+		hosts => #{"*.fuzz.test" => #{routes => [{"/", twbs_test_handler}]}},
+		secret => <<"fuzz-secret-fuzz-secret-fuzz-secret!">>,
+		session => #{},
+		csrf => true,
+		middleware => [{twbs_test_middleware, "fuzz"}],
+		cache_control => [{"/assets/", 60}, {"*.html", "no-store"}],
 		auth => [{"/t/private", ["secret"]}],
 		cors => #{origins => ["http://app.example"]},
 		limits => #{
@@ -90,6 +96,12 @@ base_requests()
 		<<"GET /demo?name=Ada HTTP/1.0\r\n\r\n">>,
 		<<"GET /demo/hello/Ada HTTP/1.1\r\nHost: x\r\n\r\nGET /healthz HTTP/1.1\r\nHost: x\r\n\r\n">>,
 		<<"GET /t/stream HTTP/1.1\r\nHost: x\r\n\r\n">>,
+		<<"GET /t/session HTTP/1.1\r\nHost: a.fuzz.test\r\n",
+			"Cookie: twbs_session=eyJkIjp7fX0.abc; twbs_csrf=x.y\r\n\r\n">>,
+		<<"POST /t/session HTTP/1.1\r\nHost: x\r\nCookie: a=1; twbs_csrf=x.y\r\nX-CSRF-Token: x.y\r\n",
+			"Content-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}">>,
+		<<"GET /p/a%20b/x/y HTTP/1.1\r\nHost: x\r\nX-Request-Id: fuzz-1\r\n\r\n">>,
+		<<"GET /old/x HTTP/1.1\r\nHost: x\r\nX-Block: 1\r\n\r\n">>,
 		<<"GET /t/ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
 			"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n">>]
 .

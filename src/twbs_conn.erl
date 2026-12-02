@@ -1,0 +1,696 @@
+-module(twbs_conn).
+
+%% A connection's process: TLS handshake, then requests one after
+%% another (keep-alive), reading each, finding its client behind trusted
+%% proxies, and sending the answer.
+%% Part of twbs, not for use on its own; see twbs.erl.
+
+%% For twbs's other modules.
+-export([accept/2, connection/2, context/1, deadline/1, draining/0, header/2, header_key/1, linger_close/1,
+	peer/1, peer_ip/1, send_continue/2, sock_close/1, sock_recv/3, sock_send/2, sock_setopts/2,
+	time_left/1, trusted/2]).
+
+%% Started or called through ?MODULE, so that running processes move on to
+%% newly loaded code.
+-export([client_loop/2]).
+
+-include("../include/twbs.hrl").
+
+%% A connection's own process. It waits until the acceptor has handed it
+%% the socket, and takes itself off the list of open connections when done.
+connection(Conn = {_Transport, Sock}, Key)
+->
+	receive
+		{go, Sock} -> ok
+	end,
+	try
+		start_conn(Conn, Key)
+	after
+		catch ets:delete(?CONNS, self())
+	end
+.
+
+accept(http, LSock)
+->
+	case gen_tcp:accept(LSock) of
+		{ok, Sock} -> {ok, {gen_tcp, Sock}};
+		Error -> Error
+	end
+;
+accept(https, LSock)
+->
+	case ssl:transport_accept(LSock) of
+		{ok, Sock} -> {ok, {ssl, Sock}};
+		Error -> Error
+	end
+.
+
+%% The TLS handshake runs here, in the connection's own process, so a
+%% slow or broken client can't hold up the acceptor.
+start_conn(Conn = {gen_tcp, _Sock}, Key) -> ?MODULE:client_loop(Conn, Key);
+start_conn({ssl, Sock}, Key)
+->
+	case ssl:handshake(Sock, ?HANDSHAKE_TIMEOUT) of
+		{ok, TlsSock} -> ?MODULE:client_loop({ssl, TlsSock}, Key);
+		{error, _} -> ssl:close(Sock)
+	end
+.
+
+%% A connection is {gen_tcp, Socket} or {ssl, Socket}. Both modules have
+%% the same recv, send and close; options and the peer address go through
+%% inet for plain TCP.
+sock_recv({Transport, Sock}, Len, Timeout) -> Transport:recv(Sock, Len, Timeout).
+
+sock_send({Transport, Sock}, Data) -> Transport:send(Sock, Data).
+
+sock_close({Transport, Sock}) -> Transport:close(Sock).
+
+sock_shutdown({Transport, Sock}, How) -> Transport:shutdown(Sock, How).
+
+%% Closing while the client is still sending makes the system reset the
+%% connection, and the client may lose the response we just sent. So stop
+%% writing, read and drop whatever is still coming for a moment, then
+%% close (RFC 9112, 9.6).
+linger_close(Conn)
+->
+	_ = sock_shutdown(Conn, write),
+	_ = sock_setopts(Conn, [{packet, raw}]),
+	discard_input(Conn, deadline(?LINGER_TIMEOUT)),
+	sock_close(Conn)
+.
+
+discard_input(Conn, Deadline)
+->
+	case sock_recv(Conn, 0, time_left(Deadline)) of
+		{ok, _Data} -> discard_input(Conn, Deadline);
+		_ -> ok
+	end
+.
+
+sock_setopts({gen_tcp, Sock}, Opts) -> inet:setopts(Sock, Opts);
+sock_setopts({ssl, Sock}, Opts) -> ssl:setopts(Sock, Opts).
+
+sock_peer({gen_tcp, Sock}) -> inet:peername(Sock);
+sock_peer({ssl, Sock}) -> ssl:peername(Sock).
+
+%% ---------------------------------------------------------------------
+%% Connection handler
+%% ---------------------------------------------------------------------
+
+%% The listener's context: its options, kept in persistent_term by twbs
+%% (reading it copies nothing) and read again for every request, so
+%% twbs:reconfigure/1 reaches connections that are already open.
+-spec context(term()) -> map() | undefined.
+context(Key) -> persistent_term:get(Key, undefined).
+
+client_loop(Conn, Key)
+->
+	case context(Key) of
+		undefined -> sock_close(Conn);
+		Ctx -> serve(Conn, Key, Ctx)
+	end
+.
+
+serve(Conn, Key, Ctx = #{scheme := Scheme, cors := Cors, limits := Limits})
+->
+	twbs:mark(idle),
+	case read_request(Conn, Limits) of
+		%% The connection may have waited a while for this request: answer it
+		%% with the options as they are now.
+		{ok, Req, KeepAlive} -> answer(Conn, Key, Req, KeepAlive, latest(Key, Ctx));
+		{error, Status, Headers}
+		->
+			Started = erlang:monotonic_time(),
+			Peer = peer(Conn),
+			Req = with_request_id(#{
+				scheme => Scheme,
+				method => <<"-">>,
+				path => undefined,
+				headers => Headers,
+				peer => Peer,
+				client => peer_ip(Peer)}),
+			started(Req),
+			Error = twbs_http:error_page(Status, twbs_http:error_format(Headers)),
+			Response = request_id_header(secure(twbs_cors:add_cors(Error, Headers, Cors), Req, Ctx), Req),
+			Bytes = twbs_http:send_response(Conn, 'GET', Response, false),
+			finished(Req, Response, Bytes, Started),
+			linger_close(Conn);
+		{error, _} -> sock_close(Conn)
+	end
+.
+
+answer(Conn, Key, Req0 = #{method := Method, headers := Headers}, KeepAlive0, Ctx)
+->
+	#{scheme := Scheme, cors := Cors, trusted_proxies := Proxies} = Ctx,
+	Started = erlang:monotonic_time(),
+	Req = with_request_id(forwarded(Req0#{scheme => Scheme}, Proxies)),
+	started(Req),
+	Answer = twbs_cors:add_cors(framing(twbs_router:dispatch(Req, Ctx), Req), Headers, Cors),
+	Response = request_id_header(secure(Answer, Req, Ctx), Req),
+	KeepAlive = KeepAlive0 andalso not draining() andalso not closes(Response),
+	Bytes = twbs_http:send_response(Conn, Method, Response, KeepAlive),
+	finished(Req, Response, Bytes, Started),
+	case {KeepAlive, Req} of
+		{true, _} -> ?MODULE:client_loop(Conn, Key);
+		%% An upload that was refused is still coming in.
+		{false, #{upload := _}} -> linger_close(Conn);
+		{false, _} -> sock_close(Conn)
+	end
+.
+
+latest(Key, Ctx)
+->
+	case context(Key) of
+		undefined -> Ctx;
+		Latest -> Latest
+	end
+.
+
+%% The security headers, and HSTS over HTTPS when it is on, added to every
+%% response unless the handler set the same header itself.
+secure(Response, _Req, #{security_headers := false, hsts := false}) -> Response;
+secure({Status, Headers, Body}, #{scheme := Scheme}, #{security_headers := On, hsts := Hsts})
+->
+	Wanted = security_headers(On) ++ hsts_header(Scheme, Hsts),
+	Present = [header_key(Name) || {Name, _} <- Headers],
+	{Status, Headers ++ [Header || Header = {Name, _} <- Wanted, not lists:member(header_key(Name), Present)], Body}
+.
+
+security_headers(true) -> ?SECURITY_HEADERS;
+security_headers(false) -> [].
+
+hsts_header(https, Age) when is_integer(Age) -> [{"Strict-Transport-Security", "max-age=" ++ integer_to_list(Age)}];
+hsts_header(_Scheme, _Hsts) -> [].
+
+header_key(Name) -> twbs_text:lower(Name).
+
+%% A streamed body goes chunked to HTTP/1.1 clients; HTTP/1.0 has no
+%% chunks, so there it ends when the connection closes.
+framing({Status, Headers, {stream, Producer}}, #{version := {1, Minor}}) when Minor >= 1
+->
+	{Status, Headers, {stream, Producer, chunked}}
+;
+framing({Status, Headers, {stream, Producer}}, _Req) -> {Status, Headers, {stream, Producer, close}};
+%% Handlers see HEAD as GET, but a HEAD can't become a WebSocket.
+framing({101, _Headers, {websocket, _Module, _Arg, _Opts}}, #{method := 'HEAD'})
+->
+	{400, [{"Content-Type", "text/plain"}], <<"Not a WebSocket handshake\n">>}
+;
+framing(Response, _Req) -> Response.
+
+closes({_Status, _Headers, {stream, _Producer, close}}) -> true;
+closes({_Status, _Headers, {websocket, _Module, _Arg, _Opts}}) -> true;
+closes(_Response) -> false.
+
+%% Has the server, while stopping, told this connection to finish? The
+%% answer is kept, so a producer that asked first doesn't hide it from
+%% the connection.
+draining()
+->
+	receive
+		?STOPPING
+		->
+			_ = put(?STOPPING_FLAG, true),
+			true
+	after 0 -> get(?STOPPING_FLAG) =:= true
+	end
+.
+
+%% The request's start and stop events (twbs_events), and its line in the
+%% access log.
+started(Req)
+->
+	Measurements = #{system_time => erlang:system_time(), monotonic_time => erlang:monotonic_time()},
+	twbs_events:execute([twbs, request, start], Measurements, request_meta(Req))
+.
+
+finished(Req, Response = {Status, _, _}, Bytes, Started)
+->
+	Duration = erlang:monotonic_time() - Started,
+	log_access(Req, Response, Bytes, Duration),
+	Meta = (request_meta(Req))#{status => Status},
+	twbs_events:execute([twbs, request, stop], #{duration => Duration, response_bytes => Bytes}, Meta)
+.
+
+request_meta(Req) -> maps:with([method, path, scheme, client, request_id], Req).
+
+%% One report per request, which twbs_log writes as a line of text or JSON.
+log_access(Req = #{scheme := Scheme, method := Method, path := Path}, {Status, _, _}, Bytes, Duration)
+->
+	Agent = case header(<<"user-agent">>, maps:get(headers, Req, [])) of
+		undefined -> <<"-">>;
+		Value -> Value
+	end,
+	Report = #{
+		type => access,
+		client => list_to_binary(client(maps:get(client, Req, undefined))),
+		scheme => Scheme,
+		method => Method,
+		path => printable(Path),
+		status => Status,
+		bytes => Bytes,
+		ms => erlang:convert_time_unit(Duration, native, millisecond),
+		agent => Agent,
+		request_id => maps:get(request_id, Req, <<"-">>)},
+	logger:notice(Report, ?ACCESS)
+.
+
+%% The request's id: the client's or proxy's X-Request-Id when it is a sane
+%% one, else a new random one. The answer carries it back.
+with_request_id(Req = #{headers := Headers})
+->
+	Id = case header(<<"x-request-id">>, Headers) of
+		Given when is_binary(Given), byte_size(Given) >= 1, byte_size(Given) =< 128 -> sane_id(Given);
+		_ -> undefined
+	end,
+	Req#{request_id => new_id(Id)}
+.
+
+sane_id(Id)
+->
+	case lists:all(fun id_char/1, binary_to_list(Id)) of
+		true -> Id;
+		false -> undefined
+	end
+.
+
+id_char(Char) when Char >= $a, Char =< $z; Char >= $A, Char =< $Z; Char >= $0, Char =< $9 -> true;
+id_char(Char) -> lists:member(Char, "._:-").
+
+new_id(undefined) -> binary:encode_hex(crypto:strong_rand_bytes(8), lowercase);
+new_id(Id) -> Id.
+
+%% Unless the handler set one itself.
+request_id_header(Response = {Status, Headers, Body}, #{request_id := Id})
+->
+	case lists:member(<<"x-request-id">>, [header_key(Name) || {Name, _} <- Headers]) of
+		true -> Response;
+		false -> {Status, [{"X-Request-Id", Id} | Headers], Body}
+	end
+.
+
+
+client(undefined) -> "-";
+client(Ip) -> inet:ntoa(Ip).
+
+%% ---------------------------------------------------------------------
+%% Reverse proxies. Behind a trusted proxy the client is the right-most
+%% X-Forwarded-For address that isn't a trusted proxy itself: a client can
+%% put anything into the header, but only to the left of what its proxy
+%% adds. The scheme comes from X-Forwarded-Proto. Without a trusted proxy
+%% in front, both headers are ignored and the client is the peer.
+%% ---------------------------------------------------------------------
+
+forwarded(Req = #{peer := Peer, headers := Headers, scheme := Scheme}, Proxies)
+->
+	PeerIp = peer_ip(Peer),
+	case PeerIp =/= undefined andalso trusted(PeerIp, Proxies) of
+		false -> Req#{client => PeerIp};
+		true
+		->
+			Chain = [PeerIp | lists:reverse(forwarded_for(header(<<"x-forwarded-for">>, Headers)))],
+			Proto = forwarded_proto(header(<<"x-forwarded-proto">>, Headers), Scheme),
+			Req#{client => first_untrusted(Chain, Proxies), scheme => Proto}
+	end
+.
+
+peer_ip({Ip, _Port}) -> Ip;
+peer_ip(_Peer) -> undefined.
+
+%% All of the chain trusted: the left-most address is the best there is.
+first_untrusted([Ip], _Proxies) -> Ip;
+first_untrusted([Ip | Rest], Proxies)
+->
+	case trusted(Ip, Proxies) of
+		true -> first_untrusted(Rest, Proxies);
+		false -> Ip
+	end
+.
+
+forwarded_for(undefined) -> [];
+forwarded_for(Value)
+->
+	[Ip || Part <- binary:split(Value, <<",">>, [global]), {ok, Ip} <- [forwarded_address(twbs_text:trim(Part))]]
+.
+
+%% "203.0.113.7", "203.0.113.7:4711", "2001:db8::1" or "[2001:db8::1]:4711".
+forwarded_address(<<"[", Rest/binary>>)
+->
+	[Address | _] = binary:split(Rest, <<"]">>),
+	inet:parse_strict_address(binary_to_list(Address))
+;
+forwarded_address(Text)
+->
+	case binary:split(Text, <<":">>, [global]) of
+		[Host, _Port] -> inet:parse_strict_address(binary_to_list(Host));
+		_ -> inet:parse_strict_address(binary_to_list(Text))
+	end
+.
+
+forwarded_proto(undefined, Scheme) -> Scheme;
+forwarded_proto(Value, Scheme)
+->
+	case twbs_text:lower(twbs_text:trim(hd(binary:split(Value, <<",">>)))) of
+		<<"https">> -> https;
+		<<"http">> -> http;
+		_ -> Scheme
+	end
+.
+
+trusted(Ip, Proxies) -> [Net || {Net, Prefix} <- Proxies, in_network(Ip, Net, Prefix)] =/= [].
+
+in_network(Ip, Net, Prefix) when tuple_size(Ip) =:= tuple_size(Net)
+->
+	Shift = twbs:address_bits(Ip) - Prefix,
+	ip_number(Ip) bsr Shift =:= ip_number(Net) bsr Shift
+;
+in_network(_Ip, _Net, _Prefix) -> false.
+
+ip_number(Ip)
+->
+	Width = case tuple_size(Ip) of
+		4 -> 8;
+		8 -> 16
+	end,
+	Bits = Width * tuple_size(Ip),
+	<<Number:Bits>> = << <<Part:Width>> || Part <- tuple_to_list(Ip) >>,
+	Number
+.
+
+%% Returns {ok, Req, KeepAlive}; {error, HttpStatus, Headers} for requests
+%% we answer with an error page (Headers decide between HTML and JSON); or
+%% {error, Reason} when the connection is gone or sat idle too long.
+read_request(Conn, Limits = #{idle_timeout := Idle})
+->
+	case sock_recv(Conn, 0, Idle) of
+		{ok, {http_request, Method, Uri, Version}}
+		->
+			twbs:mark(busy),
+			read_after_request_line(Conn, {Method, Uri, Version}, Limits);
+		{ok, {http_error, _}} -> {error, 400, []};
+		{error, emsgsize} -> {error, 414, []};
+		{error, Reason} -> {error, Reason}
+	end
+.
+
+%% A request line over max_header_size gets 414; then the headers, which
+%% share that limit with it.
+read_after_request_line(Conn, Line = {Method, Uri, _Version}, Limits)
+->
+	#{max_header_size := Max, header_timeout := Timeout} = Limits,
+	case request_line_size(Method, Uri) of
+		Size when Size > Max -> {error, 414, []};
+		Size
+		->
+			case read_headers(Conn, [], 0, Size, deadline(Timeout), Limits) of
+				{ok, Headers} -> read_rest(Conn, Line, Headers, Limits);
+				{error, Status} when is_integer(Status) -> {error, Status, []};
+				HeaderError -> HeaderError
+			end
+	end
+.
+
+%% A rough count of the request line's bytes, for max_header_size.
+request_line_size(Method, Uri) -> byte_size(term_text(Method)) + uri_size(Uri) + 12.
+
+term_text(Atom) when is_atom(Atom) -> atom_to_binary(Atom);
+term_text(Bin) -> Bin.
+
+uri_size({abs_path, Path}) -> byte_size(Path);
+uri_size({absoluteURI, _Scheme, Host, _Port, Path}) -> byte_size(Host) + byte_size(Path) + 16;
+uri_size({scheme, Scheme, Rest}) -> byte_size(Scheme) + byte_size(Rest);
+uri_size(_Uri) -> 1.
+
+%% After the headers: check Host and Expect, then read the body.
+read_rest(Conn, {Method, Uri, Version}, Headers, Limits = #{body_timeout := BodyTimeout})
+->
+	case check_headers(Version, Headers) of
+		ok
+		->
+			case read_body(Conn, Headers, deadline(BodyTimeout), Limits) of
+				{ok, Body}
+				->
+					Req = request(Conn, Method, Uri, Headers, Body),
+					{ok, Req#{version => Version}, keep_alive(Version, Headers)};
+				%% Read later, and only if the request gets as far as a handler;
+				%% the connection closes after it either way.
+				{upload, Len}
+				->
+					Req = request(Conn, Method, Uri, Headers, <<>>),
+					{ok, Req#{version => Version, upload => {Conn, Len}}, false};
+				{error, Status} when is_integer(Status) -> {error, Status, Headers};
+				BodyError -> BodyError
+			end;
+		{error, Status} -> {error, Status, Headers}
+	end
+.
+
+request(Conn, Method, Uri, Headers, Body)
+->
+	{Path, Query} = split_uri(request_path(Uri)),
+	#{
+		method => method(Method),
+		path => Path,
+		query => parse_query(Query),
+		query_string => Query,
+		headers => Headers,
+		body => Body,
+		peer => peer(Conn)}
+.
+
+%% An HTTP/1.1 request needs exactly one Host header, and no request may
+%% have two (RFC 9112, 3.2). An Expect other than 100-continue can't be met
+%% (RFC 9110, 10.1.1).
+check_headers(Version, Headers)
+->
+	Hosts = length([Value || {<<"host">>, Value} <- Headers]),
+	case {Version, Hosts, expect_ok(header(<<"expect">>, Headers))} of
+		{{1, 1}, Count, _} when Count =/= 1 -> {error, 400};
+		{_, Count, _} when Count > 1 -> {error, 400};
+		{_, _, false} -> {error, 417};
+		_ -> ok
+	end
+.
+
+expect_ok(undefined) -> true;
+expect_ok(Expect) -> twbs_text:lower(twbs_text:trim(Expect)) =:= <<"100-continue">>.
+
+%% Deadlines are absolute, so a client can't stretch a request by sending
+%% it a byte at a time: every read gets only the time that is left.
+deadline(Ms) -> erlang:monotonic_time(millisecond) + Ms.
+
+time_left(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
+
+%% The parser only makes atoms of OPTIONS, GET, HEAD, POST, PUT, DELETE and
+%% TRACE; anything else arrives as a binary. Turn PATCH into an atom too so
+%% handlers can match all the REST methods the same way. Other methods stay
+%% binaries: making atoms from client input would fill the atom table.
+method(<<"PATCH">>) -> 'PATCH';
+method(Method) -> Method.
+
+%% Too many headers, or more bytes than max_header_size in all, get 431.
+read_headers(_Conn, _Acc, Count, _Bytes, _Deadline, #{max_headers := Max}) when Count >= Max -> {error, 431};
+read_headers(_Conn, _Acc, _Count, Bytes, _Deadline, #{max_header_size := Max}) when Bytes > Max -> {error, 431};
+read_headers(Conn, Acc, Count, Bytes, Deadline, Limits)
+->
+	case sock_recv(Conn, 0, time_left(Deadline)) of
+		{ok, {http_header, _, Name0, _, Value}}
+		->
+			Name = header_name(Name0),
+			Size = byte_size(Name) + byte_size(Value) + 4,
+			read_headers(Conn, [{Name, Value} | Acc], Count + 1, Bytes + Size, Deadline, Limits);
+		{ok, http_eoh} -> {ok, Acc};
+		{ok, {http_error, _}} -> {error, 400};
+		{error, timeout} -> {error, 408};
+		{error, emsgsize} -> {error, 431};
+		{error, Reason} -> {error, Reason}
+	end
+.
+
+%% Known headers arrive as atoms ('Content-Length'), others as binaries.
+%% Make them all lower-case binaries so handlers have one form to match.
+header_name(Name) when is_atom(Name) -> twbs_text:lower(atom_to_binary(Name));
+header_name(Name) -> twbs_text:lower(Name).
+
+header(Name, Headers)
+->
+	case lists:keyfind(Name, 1, Headers) of
+		{_, Value} -> Value;
+		false -> undefined
+	end
+.
+
+%% The http_bin parser stops after the headers. For a body, switch the
+%% socket to raw (and line mode for chunk sizes), read the body, then
+%% switch back so the next request on this connection is parsed again.
+read_body(Conn, Headers, Deadline, #{max_body := MaxBody, max_upload := MaxUpload})
+->
+	case {header(<<"transfer-encoding">>, Headers), header(<<"content-length">>, Headers)} of
+		{undefined, undefined} -> {ok, <<>>};
+		{undefined, LenBin}
+		->
+			case content_length(LenBin) of
+				{ok, 0} -> {ok, <<>>};
+				{ok, Len} when Len =< MaxBody -> recv_body(Conn, Headers, {length, Len}, Deadline);
+				{ok, Len} when Len =< MaxUpload -> {upload, Len};
+				{ok, _} -> {error, 413};
+				error -> {error, 400}
+			end;
+		{Encoding, undefined}
+		->
+			case twbs_text:lower(twbs_text:trim(Encoding)) of
+				<<"chunked">> -> recv_body(Conn, Headers, {chunked, MaxBody}, Deadline);
+				_ -> {error, 501}
+			end;
+		_
+		->
+			%% Both at once is how request smuggling starts: refuse it.
+			{error, 400}
+	end
+.
+
+content_length(Bin)
+->
+	try binary_to_integer(twbs_text:trim(Bin)) of
+		Len when Len >= 0 -> {ok, Len};
+		_ -> error
+	catch
+		error:badarg -> error
+	end
+.
+
+%% How is {length, Len} for a Content-Length body or {chunked, MaxBody}.
+recv_body(Conn, Headers, How, Deadline)
+->
+	send_continue(Conn, Headers),
+	Result = read_body_as(How, Conn, Deadline),
+	_ = sock_setopts(Conn, [{packet, http_bin}]),
+	case Result of
+		{error, timeout} -> {error, 408};
+		_ -> Result
+	end
+.
+
+read_body_as({length, Len}, Conn, Deadline) -> read_exact(Conn, Len, Deadline);
+read_body_as({chunked, MaxBody}, Conn, Deadline) -> read_chunks(Conn, [], 0, Deadline, MaxBody).
+
+%% Clients such as curl wait for this before sending a larger body.
+send_continue(Conn, Headers)
+->
+	case header(<<"expect">>, Headers) of
+		undefined -> ok;
+		Expect
+		->
+			case twbs_text:lower(Expect) of
+				<<"100-continue">> -> sock_send(Conn, <<"HTTP/1.1 100 Continue\r\n\r\n">>);
+				_ -> ok
+			end
+	end
+.
+
+read_exact(Conn, Len, Deadline)
+->
+	_ = sock_setopts(Conn, [{packet, raw}]),
+	sock_recv(Conn, Len, time_left(Deadline))
+.
+
+read_line(Conn, Deadline)
+->
+	_ = sock_setopts(Conn, [{packet, line}]),
+	sock_recv(Conn, 0, time_left(Deadline))
+.
+
+%% A chunked body is "<hex size>[;extension]\r\n<data>\r\n" repeated,
+%% ending with a chunk of size 0 and optional trailer lines.
+read_chunks(Conn, Acc, Total, Deadline, MaxBody)
+->
+	case read_line(Conn, Deadline) of
+		{ok, Line}
+		->
+			case chunk_size(Line) of
+				{ok, 0} -> skip_trailers(Conn, iolist_to_binary(Acc), 0, Deadline);
+				{ok, Len} when Total + Len =< MaxBody
+				->
+					case read_exact(Conn, Len + 2, Deadline) of
+						{ok, <<Data:Len/binary, "\r\n">>}
+						->
+							read_chunks(Conn, [Acc, Data], Total + Len, Deadline, MaxBody);
+						{ok, _} -> {error, 400};
+						DataError -> DataError
+					end;
+				{ok, _} -> {error, 413};
+				error -> {error, 400}
+			end;
+		LineError -> LineError
+	end
+.
+
+chunk_size(Line)
+->
+	[Hex | _] = binary:split(Line, [<<";">>, <<"\r">>, <<"\n">>]),
+	try binary_to_integer(twbs_text:trim(Hex), 16) of
+		Len when Len >= 0 -> {ok, Len};
+		_ -> error
+	catch
+		error:badarg -> error
+	end
+.
+
+skip_trailers(_Conn, _Body, Count, _Deadline) when Count >= 100 -> {error, 400};
+skip_trailers(Conn, Body, Count, Deadline)
+->
+	case read_line(Conn, Deadline) of
+		{ok, <<"\r\n">>} -> {ok, Body};
+		{ok, <<"\n">>} -> {ok, Body};
+		{ok, _Trailer} -> skip_trailers(Conn, Body, Count + 1, Deadline);
+		Error -> Error
+	end
+.
+
+request_path({abs_path, Path}) -> Path;
+request_path({absoluteURI, _, _, _, Path}) -> Path;
+request_path(_) -> undefined.
+
+%% <<"/a/b?x=1#top">> -> {<<"/a/b">>, <<"x=1">>}
+split_uri(undefined) -> {undefined, <<>>};
+split_uri(Uri)
+->
+	[NoFragment | _] = binary:split(Uri, <<"#">>),
+	case binary:split(NoFragment, <<"?">>) of
+		[Path, Query] -> {Path, Query};
+		[Path] -> {Path, <<>>}
+	end
+.
+
+parse_query(<<>>) -> [];
+parse_query(Query)
+->
+	case uri_string:dissect_query(Query) of
+		Pairs when is_list(Pairs) -> Pairs;
+		_ -> []
+	end
+.
+
+peer(Conn)
+->
+	case sock_peer(Conn) of
+		{ok, Peer} -> Peer;
+		_ -> undefined
+	end
+.
+
+printable(undefined) -> <<"-">>;
+printable(Path) -> Path.
+
+%% Connection is a list of tokens, maybe spread over several headers.
+keep_alive(Version, Headers)
+->
+	Values = [Value || {<<"connection">>, Value} <- Headers],
+	Split = [Token || Value <- Values, Token <- binary:split(Value, <<",">>, [global])],
+	Tokens = [twbs_text:lower(twbs_text:trim(Token)) || Token <- Split],
+	Close = lists:member(<<"close">>, Tokens),
+	case Version of
+		{1, 1} -> not Close;
+		_ -> lists:member(<<"keep-alive">>, Tokens) andalso not Close
+	end
+.

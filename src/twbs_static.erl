@@ -1,0 +1,411 @@
+-module(twbs_static).
+
+%% Static files, and gzip for them and for handler answers.
+%% Part of twbs, not for use on its own; see twbs.erl.
+
+%% For twbs's other modules.
+-export([compress/3, method_not_allowed/1, serve_static/5]).
+
+-include("../include/twbs.hrl").
+-include_lib("kernel/include/file.hrl").
+
+%% ---------------------------------------------------------------------
+%% Static files
+%% ---------------------------------------------------------------------
+
+serve_static(Req = #{method := Method, path := RawPath}, Segments, DocRoot, Fmt, Ttl)
+	when Method =:= 'GET'; Method =:= 'HEAD'
+->
+	Slash = binary:last(RawPath) =:= $/,
+	case cached_lookup(DocRoot, Segments, Slash, Ttl) of
+		forbidden -> twbs_http:error_page(403, Fmt);
+		redirect -> {301, [{"Location", [RawPath, "/", query_part(maps:get(query_string, Req))]}], <<>>};
+		{status, Status} -> twbs_http:error_page(Status, Fmt);
+		File -> file_response(File, maps:get(headers, Req), Fmt)
+	end
+;
+serve_static(_Req, _Segments, _DocRoot, Fmt, _Ttl) -> method_not_allowed(Fmt).
+
+%% ---------------------------------------------------------------------
+%% Finding the file. On Windows every look at the disk costs half a
+%% millisecond or more, and a request takes several (each folder on the
+%% way checked for links, the file's size and date, opening it), so the
+%% outcome is kept for file_cache ms, with the contents of small files.
+%% ---------------------------------------------------------------------
+
+cached_lookup(DocRoot, Segments, Slash, 0) -> lookup(DocRoot, Segments, Slash);
+cached_lookup(DocRoot, Segments, Slash, Ttl)
+->
+	Key = {DocRoot, Segments, Slash},
+	Now = erlang:monotonic_time(millisecond),
+	case catch ets:lookup(?FILES, Key) of
+		[{_, Expires, Found}] when Expires > Now -> Found;
+		[{_, Expires, Stale}]
+		->
+			%% Only the first to find it stale looks again; the others go on
+			%% with the old answer meanwhile, instead of all going to the disk
+			%% at once.
+			case claim(Key, Expires, Now + Ttl) of
+				true -> refresh(Key, DocRoot, Segments, Slash, Now + Ttl);
+				false -> Stale
+			end;
+		_ -> refresh(Key, DocRoot, Segments, Slash, Now + Ttl)
+	end
+.
+
+refresh(Key, DocRoot, Segments, Slash, Expires)
+->
+	Found = lookup(DocRoot, Segments, Slash),
+	remember(Key, Expires, Found),
+	Found
+.
+
+%% Moves the entry's expiry on, if no one else has since it was read.
+claim(Key, Expires, Next)
+->
+	Spec = [{{'$1', Expires, '$2'}, [{'=:=', '$1', {const, Key}}], [{{'$1', Next, '$2'}}]}],
+	case catch ets:select_replace(?FILES, Spec) of
+		1 -> true;
+		_ -> false
+	end
+.
+
+%% A full cache starts over: simpler than tracking which entry is oldest,
+%% and the busy files come straight back.
+remember(Key, Expires, Found)
+->
+	case catch ets:info(?FILES, size) of
+		Size when is_integer(Size), Size >= ?FILE_CACHE_SIZE -> catch ets:delete_all_objects(?FILES);
+		_ -> ok
+	end,
+	_ = (catch ets:insert(?FILES, {Key, Expires, Found})),
+	ok
+.
+
+%% forbidden, redirect, {status, 404 | 403 | 500}, or the file:
+%% {file, Path, Size, MTime, Contents | none}.
+%%
+%% A folder asked for without its trailing slash (/guide for www/guide/)
+%% is redirected to /guide/, so relative links in its index.html resolve
+%% inside it rather than one level up.
+lookup(DocRoot, Segments, Slash)
+->
+	case lists:all(fun safe_segment/1, Segments) andalso no_links(DocRoot, Segments) of
+		false -> forbidden;
+		true
+		->
+			Path = filename:join([DocRoot | Segments]),
+			case {filelib:is_dir(Path), Slash} of
+				{true, false} -> redirect;
+				{true, true} -> file_entry(filename:join(Path, "index.html"));
+				{false, _} -> file_entry(Path)
+			end
+	end
+.
+
+query_part(<<>>) -> "";
+query_part(Query) -> ["?", Query].
+
+%% Every folder and file on the way down from DocRoot must be real: a
+%% symbolic link or a Windows junction could lead anywhere on the disk.
+%% Parts that don't exist are left to serve_file/3 (404).
+no_links(_Dir, []) -> true;
+no_links(Dir, [Seg | Rest])
+->
+	Path = filename:join(Dir, Seg),
+	case file:read_link_info(Path) of
+		{ok, #file_info{type = symlink}} -> false;
+		_ -> no_links(Path, Rest)
+	end
+.
+
+method_not_allowed(Fmt)
+->
+	{405, Headers, Body} = twbs_http:error_page(405, Fmt),
+	{405, [{"Allow", "GET, HEAD"} | Headers], Body}
+.
+
+%% Refuse anything that could climb out of DocRoot: "..", drive letters,
+%% backslashes, and slashes that came in encoded as %2F. Windows drops
+%% trailing dots and spaces from names, so "..." or ".. " would act like
+%% "..": refuse any segment that ends in one.
+%%
+%% Hidden files and folders (.env, .git, .htpasswd) are refused too, except
+%% .well-known, which certificate checks and security.txt use.
+safe_segment(<<".well-known">>) -> true;
+safe_segment(<<".", _/binary>>) -> false;
+safe_segment(Seg)
+->
+	Last = binary:last(Seg),
+	Last =/= $. andalso Last =/= $\s
+		andalso binary:match(Seg, [<<"/">>, <<"\\">>, <<":">>, <<0>>]) =:= nomatch
+.
+
+%% read_link_info, not read_file_info: an index.html that is a link counts
+%% as a link too.
+file_entry(File)
+->
+	case file:read_link_info(File, [{time, posix}]) of
+		{ok, #file_info{type = regular, size = Size, mtime = MTime}} -> {file, File, Size, MTime, contents(File, Size)};
+		{ok, #file_info{type = symlink}} -> forbidden;
+		{ok, _NotAFile} -> {status, 404};
+		{error, Reason} when Reason =:= enoent; Reason =:= enotdir; Reason =:= einval -> {status, 404};
+		{error, eacces} -> {status, 403};
+		{error, _} -> {status, 500}
+	end
+.
+
+%% Small files are read whole, so serving them again needs no disk at all.
+contents(File, Size) when Size =< ?SMALL_FILE
+->
+	case file:read_file(File) of
+		{ok, Data} when byte_size(Data) =:= Size -> Data;
+		_ -> none
+	end
+;
+contents(_File, _Size) -> none.
+
+%% The ETag and Last-Modified come from the file's size and modification
+%% time, so they change whenever the file does. Cache-Control: no-cache
+%% lets browsers keep a copy but ask each time; the answer is usually a
+%% short 304.
+file_response(Found = {file, File, Size, MTime, _Contents}, Headers, Fmt)
+->
+	Type = content_type(File),
+	Gzip = wants_gzip(Type, Size, Headers),
+	ETag = etag(Size, MTime, Gzip),
+	Vary = case compressible(Type) of
+		true -> [{"Vary", "Accept-Encoding"}];
+		false -> []
+	end,
+	Cache = [{"ETag", ETag}, {"Last-Modified", twbs_http:http_date(MTime)}, {"Cache-Control", "no-cache"} | Vary],
+	case {not_modified(Headers, ETag, MTime), Gzip} of
+		{true, _} -> {304, Cache, <<>>};
+		{false, true} -> gzip_response(Found, Type, Cache, Fmt);
+		{false, false} -> plain_response(Found, Type, Cache, ETag, Headers)
+	end
+.
+
+%% Read whole and compressed: only text files up to ?GZIP_MAX get here.
+gzip_response({file, _File, _Size, _MTime, Data}, Type, Cache, _Fmt) when is_binary(Data)
+->
+	{200, [{"Content-Type", Type}, {"Content-Encoding", "gzip"} | Cache], zlib:gzip(Data)}
+;
+gzip_response({file, File, _Size, _MTime, none}, Type, Cache, Fmt)
+->
+	case file:read_file(File) of
+		{ok, Data} -> {200, [{"Content-Type", Type}, {"Content-Encoding", "gzip"} | Cache], zlib:gzip(Data)};
+		{error, _} -> twbs_http:error_page(500, Fmt)
+	end
+.
+
+%% Streamed from the file: all of it, or the one range asked for.
+plain_response({file, File, Size, _MTime, Contents}, Type, Cache, ETag, Headers)
+->
+	Base = [{"Content-Type", Type}, {"Accept-Ranges", "bytes"} | Cache],
+	case range(Headers, Size, ETag) of
+		full -> {200, Base, body(File, Contents, 0, Size)};
+		{From, To}
+		->
+			ContentRange = io_lib:format("bytes ~B-~B/~B", [From, To, Size]),
+			{206, [{"Content-Range", ContentRange} | Base], body(File, Contents, From, To - From + 1)};
+		unsatisfiable -> {416, [{"Content-Range", io_lib:format("bytes */~B", [Size])} | Base], <<>>}
+	end
+.
+
+%% From memory when the file is in the cache, else streamed from disk.
+body(File, none, Offset, Length) -> {file, File, Offset, Length};
+body(_File, Contents, Offset, Length) -> binary:part(Contents, Offset, Length).
+
+etag(Size, MTime, Gzip)
+->
+	Suffix = case Gzip of
+		true -> "-gz";
+		false -> ""
+	end,
+	iolist_to_binary(io_lib:format("\"~.16b-~.16b~s\"", [Size, MTime, Suffix]))
+.
+
+%% If-None-Match wins over If-Modified-Since (RFC 9110, 13.2.2).
+not_modified(Headers, ETag, MTime)
+->
+	case twbs_conn:header(<<"if-none-match">>, Headers) of
+		undefined
+		->
+			case twbs_http:parse_http_date(twbs_conn:header(<<"if-modified-since">>, Headers)) of
+				{ok, Since} -> MTime =< Since;
+				error -> false
+			end;
+		Tags
+		->
+			Wanted = [weak_free(twbs_text:trim(Tag)) || Tag <- binary:split(Tags, <<",">>, [global])],
+			lists:member(<<"*">>, Wanted) orelse lists:member(ETag, Wanted)
+	end
+.
+
+%% W/"abc" and "abc" are the same tag for If-None-Match.
+weak_free(<<"W/", Tag/binary>>) -> Tag;
+weak_free(Tag) -> Tag.
+
+%% A single "bytes=From-To", "bytes=From-" or "bytes=-Last". Several ranges,
+%% other units, a malformed header, or an If-Range for an older version of
+%% the file all mean: send the whole file.
+range(Headers, Size, ETag)
+->
+	case {twbs_conn:header(<<"range">>, Headers), twbs_conn:header(<<"if-range">>, Headers)} of
+		{undefined, _} -> full;
+		{Range, IfRange} when IfRange =:= undefined; IfRange =:= ETag -> parse_range(Range, Size);
+		_ -> full
+	end
+.
+
+parse_range(<<"bytes=", Spec/binary>>, Size)
+->
+	case binary:split(Spec, <<"-">>) of
+		[From, To] -> byte_range(range_number(From), range_number(To), Size);
+		_ -> full
+	end
+;
+parse_range(_Range, _Size) -> full.
+
+range_number(<<>>) -> none;
+range_number(Text)
+->
+	try binary_to_integer(twbs_text:trim(Text)) of
+		N when N >= 0 -> N;
+		_ -> bad
+	catch
+		error:badarg -> bad
+	end
+.
+
+byte_range(bad, _To, _Size) -> full;
+byte_range(_From, bad, _Size) -> full;
+byte_range(none, none, _Size) -> full;
+byte_range(none, _Last, 0) -> unsatisfiable;
+byte_range(none, 0, _Size) -> unsatisfiable;
+byte_range(none, Last, Size) -> {max(0, Size - Last), Size - 1};
+byte_range(From, _To, Size) when From >= Size -> unsatisfiable;
+byte_range(From, none, Size) -> {From, Size - 1};
+byte_range(From, To, _Size) when To < From -> full;
+byte_range(From, To, Size) -> {From, min(To, Size - 1)}.
+
+wants_gzip(Type, Size, Headers)
+->
+	compressible(Type) andalso Size >= ?GZIP_MIN andalso Size =< ?GZIP_MAX
+		andalso twbs_conn:header(<<"range">>, Headers) =:= undefined
+		andalso accepts_gzip(twbs_conn:header(<<"accept-encoding">>, Headers))
+.
+
+compressible("text/" ++ _) -> true;
+compressible("application/json" ++ _) -> true;
+compressible("application/yaml" ++ _) -> true;
+compressible("image/svg+xml" ++ _) -> true;
+compressible("application/xml" ++ _) -> true;
+compressible("application/wasm" ++ _) -> true;
+compressible("application/manifest+json" ++ _) -> true;
+compressible(_Type) -> false.
+
+%% A handler's answer of ?GZIP_MIN bytes or more in a text type is gzipped
+%% for clients that accept it, unless the handler encoded it itself. A
+%% strong ETag becomes weak: the bytes sent differ from the handler's.
+compress(Response = {Status, RespHeaders, Body}, Headers, true)
+	when is_binary(Body), byte_size(Body) >= ?GZIP_MIN, Status =/= 206
+->
+	Type = response_header(<<"content-type">>, RespHeaders),
+	Plain = response_header(<<"content-encoding">>, RespHeaders) =:= undefined,
+	case Plain andalso Type =/= undefined andalso compressible(Type) of
+		false -> Response;
+		true
+		->
+			Vary = {"Vary", "Accept-Encoding"},
+			case accepts_gzip(twbs_conn:header(<<"accept-encoding">>, Headers)) of
+				true
+				->
+					Gzipped = [{"Content-Encoding", "gzip"}, Vary | [weak_etag(Header) || Header <- RespHeaders]],
+					{Status, Gzipped, zlib:gzip(Body)};
+				false -> {Status, [Vary | RespHeaders], Body}
+			end
+	end
+;
+compress(Response, _Headers, _Compress) -> Response.
+
+%% The value of a header a handler set, as a lower case string.
+response_header(Name, RespHeaders)
+->
+	case [Value || {Key, Value} <- RespHeaders, twbs_conn:header_key(Key) =:= Name] of
+		[Value | _] -> binary_to_list(twbs_text:lower(Value));
+		[] -> undefined
+	end
+.
+
+weak_etag(Header = {Name, Value})
+->
+	case {twbs_conn:header_key(Name), iolist_to_binary(Value)} of
+		{<<"etag">>, <<"W/", _/binary>>} -> Header;
+		{<<"etag">>, ETag} -> {Name, <<"W/", ETag/binary>>};
+		_ -> Header
+	end
+.
+
+%% "gzip, deflate, br" or "gzip;q=0.8" yes; "gzip;q=0" or "identity" no.
+accepts_gzip(undefined) -> false;
+accepts_gzip(Value) -> lists:any(fun is_gzip/1, binary:split(twbs_text:lower(Value), <<",">>, [global])).
+
+is_gzip(Coding)
+->
+	case [twbs_text:trim(Part) || Part <- binary:split(Coding, <<";">>, [global])] of
+		[Name | Params] when Name =:= <<"gzip">>; Name =:= <<"*">> -> not quality_zero(Params);
+		_ -> false
+	end
+.
+
+quality_zero(Params) -> lists:member(Params, [[<<"q=0">>], [<<"q=0.0">>], [<<"q=0.00">>], [<<"q=0.000">>]]).
+
+content_type(File) -> mime(twbs_text:lower(extension(File))).
+
+%% The extension as bytes: the path's segments are whatever the client
+%% sent, not always UTF-8.
+extension(File)
+->
+	case filename:extension(File) of
+		Ext when is_binary(Ext) -> Ext;
+		Ext -> unicode:characters_to_binary(Ext)
+	end
+.
+
+mime(<<".html">>) -> "text/html; charset=utf-8";
+mime(<<".htm">>) -> "text/html; charset=utf-8";
+mime(<<".css">>) -> "text/css; charset=utf-8";
+mime(<<".js">>) -> "text/javascript; charset=utf-8";
+mime(<<".mjs">>) -> "text/javascript; charset=utf-8";
+mime(<<".map">>) -> "application/json";
+mime(<<".webmanifest">>) -> "application/manifest+json";
+mime(<<".wasm">>) -> "application/wasm";
+mime(<<".xml">>) -> "application/xml";
+mime(<<".csv">>) -> "text/csv; charset=utf-8";
+mime(<<".md">>) -> "text/markdown; charset=utf-8";
+mime(<<".pdf">>) -> "application/pdf";
+mime(<<".zip">>) -> "application/zip";
+mime(<<".woff2">>) -> "font/woff2";
+mime(<<".woff">>) -> "font/woff";
+mime(<<".ttf">>) -> "font/ttf";
+mime(<<".otf">>) -> "font/otf";
+mime(<<".avif">>) -> "image/avif";
+mime(<<".mp4">>) -> "video/mp4";
+mime(<<".webm">>) -> "video/webm";
+mime(<<".mp3">>) -> "audio/mpeg";
+mime(<<".ogg">>) -> "audio/ogg";
+mime(<<".wav">>) -> "audio/wav";
+mime(<<".json">>) -> "application/json";
+mime(<<".txt">>) -> "text/plain; charset=utf-8";
+mime(<<".yaml">>) -> "application/yaml";
+mime(<<".yml">>) -> "application/yaml";
+mime(<<".svg">>) -> "image/svg+xml";
+mime(<<".png">>) -> "image/png";
+mime(<<".jpg">>) -> "image/jpeg";
+mime(<<".jpeg">>) -> "image/jpeg";
+mime(<<".gif">>) -> "image/gif";
+mime(<<".webp">>) -> "image/webp";
+mime(<<".ico">>) -> "image/x-icon";
+mime(_) -> "application/octet-stream".

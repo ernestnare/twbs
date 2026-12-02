@@ -6,13 +6,24 @@
 %% on bytes that aren't UTF-8, which a client can put anywhere. These take
 %% any bytes and only change ASCII.
 
--export([lower/1, trim/1]).
+-export([lower/1, trim/1, utf8/1]).
 
 -spec lower(iodata()) -> binary().
 lower(Text) -> << <<(lower_char(Char))>> || <<Char>> <= iolist_to_binary(Text) >>.
 
 lower_char(Char) when Char >= $A, Char =< $Z -> Char + 32;
 lower_char(Char) -> Char.
+
+%% The bytes as valid UTF-8, for logs and JSON: UTF-8 stays as it is, and
+%% anything else is read as Latin-1.
+-spec utf8(binary()) -> binary().
+utf8(Bytes)
+->
+	case unicode:characters_to_binary(Bytes) of
+		Text when is_binary(Text) -> Text;
+		_ -> unicode:characters_to_binary(Bytes, latin1)
+	end
+.
 
 %% Spaces, tabs and line ends off both ends.
 -spec trim(iodata()) -> binary().

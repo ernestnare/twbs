@@ -1,6 +1,8 @@
-# Build output. ebin/twbs.app is written by hand and nothing regenerates
-# it, so it stays in the repository.
+# Build output. ebin/twbs.app is written from src/twbs.app.src by
+# twbs_dev:build(), and kept in the repository so a plain erl -make build
+# has it too. rebar3 builds under _build.
 ebin/*.beam
+_build/
 test/*.beam
 
 # Private keys and certificates: never commit these.

@@ -1,8 +1,9 @@
 -module(twbs_metrics).
 
 %% Request metrics for twbs, served at /metrics in Prometheus' text format
-%% when the metrics option is on. Counting is lock-free (counters), so it
-%% costs every request almost nothing.
+%% when the metrics option is on. The counts come from twbs_events (this
+%% module is an ordinary handler of them) and are lock-free (counters),
+%% so they cost every request almost nothing.
 %%
 %%   twbs_requests_total{class="2xx"}       requests answered, by status class
 %%   twbs_request_duration_seconds_sum       time spent answering them
@@ -12,7 +13,7 @@
 %%   twbs_handler_timeouts_total             handlers stopped after handler_timeout
 %%   twbs_open_connections                   connections open right now
 
--export([init/0, observe/3, count/1, render/1]).
+-export([init/0, handle_event/4, render/1]).
 
 -define(REF, {?MODULE, counters}).
 
@@ -22,49 +23,39 @@
 -define(CLASS_3XX, 3).
 -define(CLASS_4XX, 4).
 -define(CLASS_5XX, 5).
--define(DURATION_MS, 6).
+-define(DURATION_US, 6).
 -define(REQUESTS, 7).
 -define(BYTES, 8).
 -define(RATE_LIMITED, 9).
 -define(HANDLER_TIMEOUTS, 10).
 -define(SLOTS, 10).
 
-%% Made once per VM and kept across server restarts, so counts don't jump
-%% back to zero (what Prometheus expects of a counter while the VM runs).
+-define(EVENTS, [[twbs, request, stop], [twbs, request, rate_limited], [twbs, handler, timeout]]).
+
+%% The counters are made, and the handler attached, once per VM and kept
+%% across server restarts, so counts don't jump back to zero (what
+%% Prometheus expects of a counter while the VM runs).
 -spec init() -> ok.
 init()
 ->
 	case persistent_term:get(?REF, undefined) of
 		undefined -> persistent_term:put(?REF, counters:new(?SLOTS, [write_concurrency]));
 		_Ref -> ok
-	end
+	end,
+	_ = twbs_events:attach(?MODULE, ?EVENTS, fun ?MODULE:handle_event/4, persistent_term:get(?REF)),
+	ok
 .
 
--spec observe(100..599, non_neg_integer(), non_neg_integer()) -> ok.
-observe(Status, Bytes, Ms)
+-spec handle_event(twbs_events:event(), map(), map(), counters:counters_ref()) -> ok.
+handle_event([twbs, request, stop], #{duration := Duration, response_bytes := Bytes}, #{status := Status}, Ref)
 ->
-	case persistent_term:get(?REF, undefined) of
-		undefined -> ok;
-		Ref
-		->
-			counters:add(Ref, Status div 100, 1),
-			counters:add(Ref, ?REQUESTS, 1),
-			counters:add(Ref, ?DURATION_MS, Ms),
-			counters:add(Ref, ?BYTES, Bytes)
-	end
-.
-
--spec count(rate_limited | handler_timeout) -> ok.
-count(Event)
-->
-	case persistent_term:get(?REF, undefined) of
-		undefined -> ok;
-		Ref -> counters:add(Ref, slot(Event), 1)
-	end
-.
-
-slot(rate_limited) -> ?RATE_LIMITED;
-slot(handler_timeout) -> ?HANDLER_TIMEOUTS.
+	counters:add(Ref, Status div 100, 1),
+	counters:add(Ref, ?REQUESTS, 1),
+	counters:add(Ref, ?DURATION_US, erlang:convert_time_unit(Duration, native, microsecond)),
+	counters:add(Ref, ?BYTES, Bytes)
+;
+handle_event([twbs, request, rate_limited], _Measurements, _Meta, Ref) -> counters:add(Ref, ?RATE_LIMITED, 1);
+handle_event([twbs, handler, timeout], _Measurements, _Meta, Ref) -> counters:add(Ref, ?HANDLER_TIMEOUTS, 1).
 
 %% The text format: https://prometheus.io/docs/instrumenting/exposition_formats/
 -spec render(non_neg_integer()) -> iodata().
@@ -72,13 +63,13 @@ render(OpenConnections)
 ->
 	Ref = persistent_term:get(?REF),
 	Get = [counters:get(Ref, Slot) || Slot <- lists:seq(1, ?SLOTS)],
-	[C1, C2, C3, C4, C5, DurationMs, Requests, Bytes, Limited, Timeouts] = Get,
+	[C1, C2, C3, C4, C5, DurationUs, Requests, Bytes, Limited, Timeouts] = Get,
 	Classes = [{"1xx", C1}, {"2xx", C2}, {"3xx", C3}, {"4xx", C4}, {"5xx", C5}],
 	[
 		help("twbs_requests_total", "Requests answered, by status class.", counter),
 		[["twbs_requests_total{class=\"", Class, "\"} ", integer_to_list(N), "\n"] || {Class, N} <- Classes],
 		help("twbs_request_duration_seconds", "Time spent answering requests.", summary),
-		["twbs_request_duration_seconds_sum ", float_to_list(DurationMs / 1000, [{decimals, 3}]), "\n"],
+		["twbs_request_duration_seconds_sum ", float_to_list(DurationUs / 1000000, [{decimals, 6}]), "\n"],
 		["twbs_request_duration_seconds_count ", integer_to_list(Requests), "\n"],
 		help("twbs_response_bytes_total", "Response body bytes sent.", counter),
 		["twbs_response_bytes_total ", integer_to_list(Bytes), "\n"],

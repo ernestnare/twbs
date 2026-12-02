@@ -100,6 +100,7 @@ tests(ok)
 		{"stop closes open connections", ?_test(stop_closes())},
 		{"proc_lib:stop works too", ?_test(proc_lib_stop())},
 		{"connection limit", ?_test(limit())},
+		{"a pool of acceptors per socket", ?_test(acceptor_pool())},
 		{"dead connections don't use up the limit", ?_test(dead_connections())},
 		{timeout, 30, {"headers trickled too slowly get 408", ?_test(slow_headers())}}
 	]
@@ -109,13 +110,18 @@ reloads()
 ->
 	{ok, Server} = twbs:start(#{port => ?PORT, routes => [{"/api/users", users_api}]}),
 	Store = whereis(users_api),
-	reload(twbs), reload(users_api), timer:sleep(200),
-	reload(twbs), reload(users_api), timer:sleep(500),
+	reload_server(), reload(users_api), timer:sleep(200),
+	reload_server(), reload(users_api), timer:sleep(500),
 	?assertEqual(Server, whereis(twbs)),
 	?assertEqual(Store, whereis(users_api)),
 	?assertMatch({200, _, _}, req("GET", "/api/users")),
 	ok = twbs:stop()
 .
+
+%% The server, its acceptors and its connections run in these modules;
+%% the second reload purges the first one's code, killing what still runs
+%% in it.
+reload_server() -> _ = [reload(Module) || Module <- [twbs, twbs_acceptor, twbs_conn]], ok.
 
 reload(Module)
 ->
@@ -128,7 +134,7 @@ sys_messages()
 	{ok, _} = twbs:start(#{port => ?PORT, auth => [{"/private", ["secret"]}]}),
 	try
 		%% One listener per address: IPv4, plus IPv6 where the machine has it.
-		?assertMatch({state, [_ | _], 3000, []}, sys:get_state(twbs)),
+		?assertMatch({state, [_ | _], 3000, [], #{}, #{}}, sys:get_state(twbs)),
 		?assertEqual(users_api, sys:get_state(users_api)),
 		ok = sys:suspend(twbs),
 		?assertMatch({404, _, _}, req("GET", "/nope")),
@@ -211,6 +217,29 @@ send_again(Sock)
 	Sock
 .
 
+%% Each listen socket gets its own acceptors; one that dies is replaced,
+%% and many clients connecting at once are all served.
+acceptor_pool()
+->
+	?assertEqual({error, {bad_option, acceptors}}, twbs:start(#{port => ?PORT, acceptors => 0})),
+	{ok, _} = twbs:start(#{port => ?PORT, acceptors => 3}),
+	try
+		{state, [{http, ?PORT, _, Acceptors, _} | _], _, _, _, _} = sys:get_state(twbs),
+		?assertEqual(3, length(Acceptors)),
+		[Victim | Others] = Acceptors,
+		exit(Victim, kill),
+		timer:sleep(100),
+		{state, [{http, ?PORT, _, Now, _} | _], _, _, _, _} = sys:get_state(twbs),
+		?assertEqual(3, length(Now)),
+		?assertNot(lists:member(Victim, Now)),
+		?assertEqual([], Others -- Now),
+		_ = [twbs_test_lib:async(pool, "GET", "/nope", [], <<>>) || _ <- lists:seq(1, 50)],
+		?assertEqual(lists:duplicate(50, 404), [twbs_test_lib:await(pool, 5000) || _ <- lists:seq(1, 50)])
+	after
+		ok = twbs:stop()
+	end
+.
+
 limit()
 ->
 	{ok, _} = twbs:start(#{port => ?PORT, max_connections => 2}),
@@ -230,7 +259,7 @@ dead_connections()
 ->
 	{ok, _} = twbs:start(#{port => ?PORT, max_connections => 1}),
 	_Doomed = kept_alive(),
-	reload(twbs), timer:sleep(200), reload(twbs), timer:sleep(500),
+	reload_server(), timer:sleep(200), reload_server(), timer:sleep(500),
 	?assertMatch({404, _, _}, req("GET", "/nope")),
 	ok = twbs:stop()
 .
@@ -299,7 +328,7 @@ ipv6_test()
 ->
 	{ok, _} = twbs:start(#{port => ?PORT}),
 	try
-		{state, Listeners, _, _} = sys:get_state(twbs),
+		{state, Listeners, _, _, _, _} = sys:get_state(twbs),
 		case length(Listeners) of
 			2
 			->

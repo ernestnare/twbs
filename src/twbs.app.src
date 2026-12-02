@@ -1,0 +1,30 @@
+%% Application resource file for twbs, the one place its metadata lives.
+%% rebar3 builds ebin/twbs.app from it with the module list filled in;
+%% twbs_dev:build() does the same for the Emakefile build.
+%%
+%% env holds the default twbs options (see twbs.erl). docroot is left out
+%% so twbs uses priv/www, and users_file so users_api uses
+%% <project>/data/users.dets.
+%%
+%% /api needs a bearer token. The tokens come from the TWBS_API_TOKENS
+%% environment variable (comma-separated); without it, every /api request
+%% gets 401.
+
+{application, twbs,
+ [{description, "twbs: a small HTTP/HTTPS server with static files and handler modules"},
+  {vsn, "0.4.0"},
+  {modules, []},
+  {registered, [twbs, twbs_sup, users_api]},
+  %% crypto hashes the API tokens. ssl is only needed for HTTPS: started
+  %% when it is installed, but the app also runs without it.
+  {applications, [kernel, stdlib, crypto, ssl]},
+  {optional_applications, [ssl]},
+  {mod, {twbs_app, []}},
+  {env, [{port, 8080},
+         {ip, loopback},
+         {redirect, false},
+         {routes, [{"/api/users", users_api}, {"/demo", twbs_demo}]},
+         {auth, [{"/api", {env, "TWBS_API_TOKENS"}}]},
+         {access_log, "log/access.log"}]},
+  {links, [{"GitHub", "https://github.com/ernestnare/twbs"}]}
+ ]}.

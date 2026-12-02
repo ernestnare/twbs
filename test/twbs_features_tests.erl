@@ -7,6 +7,9 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+%% Event handlers, called through fun ?MODULE:Name/4.
+-export([forward_event/4, crash_event/4]).
+
 -import(twbs_test_lib, [req/2, req/3, req/4, raw/1, header/2, ws_open/2, ws_send/3, ws_recv/1, form/1]).
 
 -define(ROUTES, [{"/t", twbs_test_handler}]).
@@ -23,6 +26,16 @@ features_test_()
 		{"connections per client", ?_test(with(client_options(), fun client_connections/0))},
 		{"trusted proxies' connections not limited", ?_test(with(proxy_options(), fun proxy_connections/0))},
 		{"/healthz and /metrics", ?_test(health_and_metrics())},
+		{"events for monitoring", ?_test(with(#{}, fun monitoring_events/0))},
+		{"middleware in order, before auth", ?_test(with(middleware_options(), fun middleware/0))},
+		{"path parameters in routes and auth", ?_test(with(param_options(), fun path_params/0))},
+		{"request ids", ?_test(with(#{}, fun request_ids/0))},
+		{"Cache-Control rules for static files", ?_test(cache_rules())},
+		{"static file lookups cached for file_cache ms", ?_test(file_cache())},
+		{"virtual hosts", ?_test(virtual_hosts())},
+		{"options changed while running", ?_test(with(#{}, fun reconfigure/0))},
+		{"JSON access log", ?_test(json_log())},
+		{"refused connections reported", ?_test(with(client_options(), fun refused_event/0))},
 		{"certificates reloaded", ?_test(certificates())},
 		{"gzip for handler answers", ?_test(with(#{}, fun gzip/0))},
 		{"gzip can be turned off", ?_test(with(#{compress => false}, fun no_gzip/0))},
@@ -230,6 +243,358 @@ metrics_auth()
 ->
 	?assertMatch({401, _, _}, req("GET", "/metrics")),
 	?assertMatch({200, _, _}, req("GET", "/metrics", [?SECRET]))
+.
+
+%% ---------------------------------------------------------------------
+%% twbs:reconfigure/1
+%% ---------------------------------------------------------------------
+
+reconfigure()
+->
+	Open = kept_open(),
+	?assertMatch({404, _, _}, req("GET", "/metrics")),
+	{200, Before, _} = req("GET", "/t/x"),
+	?assertEqual(<<"DENY">>, header("x-frame-options", Before)),
+	Changes = #{metrics => true, security_headers => false, routes => [{"/u", twbs_test_handler}]},
+	ok = twbs:reconfigure(Changes),
+	?assertMatch({200, _, _}, req("GET", "/metrics")),
+	%% A connection opened before takes the new options at its next request.
+	ok = twbs_test_lib:send_req(Open, "GET", "/metrics", []),
+	?assertMatch({200, _, _}, twbs_test_lib:recv_response(Open)),
+	ok = gen_tcp:close(Open),
+	%% routes replaces the route table.
+	?assertMatch({404, _, _}, req("GET", "/t/x")),
+	{200, After, _} = req("GET", "/u/x"),
+	?assertEqual(undefined, header("x-frame-options", After)),
+	?assertEqual([{<<"/u">>, twbs_test_handler}], twbs:routes()),
+	%% Changes add up: auth now, the routes from before stay.
+	ok = twbs:reconfigure(#{auth => [{"/u", ["k"]}]}),
+	?assertMatch({401, _, _}, req("GET", "/u/x")),
+	?assertMatch({200, _, _}, req("GET", "/u/x", [{"Authorization", "Bearer k"}])),
+	%% A rate limit turned on while running.
+	ok = twbs:reconfigure(#{rate_limit => #{requests => 2, per => 3600}}),
+	Key = {"Authorization", "Bearer k"},
+	?assertEqual([200, 200, 429], [element(1, req("GET", "/u/x", [Key])) || _ <- lists:seq(1, 3)]),
+	%% What can't change, and options that don't check out, leave everything as it was.
+	?assertEqual({error, {not_reloadable, port}}, twbs:reconfigure(#{port => 9999})),
+	?assertEqual({error, {not_reloadable, acceptors}}, twbs:reconfigure(#{acceptors => 2})),
+	?assertEqual({error, {bad_limit, max_body}}, twbs:reconfigure(#{limits => #{max_body => 0}})),
+	?assertEqual({error, {unknown_option, colour}}, twbs:reconfigure(#{colour => blue})),
+	?assertMatch({429, _, _}, req("GET", "/u/x", [Key]))
+.
+
+%% ---------------------------------------------------------------------
+%% Virtual hosts
+%% ---------------------------------------------------------------------
+
+virtual_hosts()
+->
+	Default = twbs_test_lib:tmp_dir(),
+	Site = twbs_test_lib:tmp_dir(),
+	_ = twbs_test_lib:write_file(Default, "index.html", <<"default">>),
+	_ = twbs_test_lib:write_file(Site, "index.html", <<"site">>),
+	Hosts = #{
+		"API.test" => #{routes => [{"/", twbs_test_handler}], auth => [{"/private", ["secret"]}]},
+		"*.site.test" => #{docroot => Site},
+		"*.deep.site.test" => #{docroot => Default}},
+	with(#{docroot => Default, routes => [], hosts => Hosts}, fun host_checks/0, []),
+	?assertEqual({error, {unknown_host_option, "x", color}}, twbs:start(#{hosts => #{"x" => #{color => 1}}})),
+	?assertEqual({error, {bad_host, "x", {bad_option, routes}}}, twbs:start(#{hosts => #{"x" => #{routes => bad}}}))
+.
+
+host_checks()
+->
+	%% The host's own routes, whatever the case or port.
+	{200, _, Api} = host_get("api.test", "/x"),
+	?assertMatch(#{<<"route">> := [<<"x">>]}, json(Api)),
+	?assertMatch({200, _, _}, host_get("Api.Test:8099", "/x")),
+	%% Its own auth; other hosts don't have it.
+	?assertMatch({401, _, _}, host_get("api.test", "/private")),
+	?assertMatch({404, _, _}, host_get("localhost", "/private")),
+	%% A *. pattern fits any name under it, the longest one first, but not
+	%% the bare name.
+	?assertMatch({200, _, <<"site">>}, host_get("www.site.test", "/")),
+	?assertMatch({200, _, <<"default">>}, host_get("a.deep.site.test", "/")),
+	?assertMatch({200, _, <<"default">>}, host_get("site.test", "/")),
+	?assertMatch({404, _, _}, host_get("other.test", "/x")),
+	%% Routes are kept per host.
+	ok = twbs:add_route("api.test", "/extra", twbs_demo),
+	?assertEqual([{<<"/">>, twbs_test_handler}, {<<"/extra">>, twbs_demo}], twbs:routes("api.test")),
+	?assertEqual([], twbs:routes()),
+	?assertMatch({404, _, _}, host_get("localhost", "/extra")),
+	ok = twbs:remove_route("api.test", "/extra"),
+	%% /openapi.json describes the host's own handlers.
+	{200, _, ApiSpec} = host_get("api.test", "/openapi.json"),
+	?assertMatch(#{<<"/items">> := _}, maps:get(<<"paths">>, json(ApiSpec))),
+	{200, _, DefaultSpec} = host_get("localhost", "/openapi.json"),
+	?assertEqual(#{}, maps:get(<<"paths">>, json(DefaultSpec)))
+.
+
+host_get(Host, Path) -> req("GET", Path, [{"Host", Host}]).
+
+%% ---------------------------------------------------------------------
+%% file_cache
+%% ---------------------------------------------------------------------
+
+file_cache()
+->
+	Dir = twbs_test_lib:tmp_dir(),
+	File = twbs_test_lib:write_file(Dir, "a.txt", <<"one">>),
+	with(#{docroot => Dir, file_cache => 300}, fun file_cache/1, [File]),
+	with(#{docroot => Dir, file_cache => 0}, fun no_file_cache/1, [File]),
+	?assertEqual({error, {bad_option, file_cache}}, twbs:start(#{file_cache => -1}))
+.
+
+file_cache(File)
+->
+	?assertMatch({200, _, <<"one">>}, req("GET", "/a.txt")),
+	ok = file:write_file(File, <<"two!">>),
+	%% Within the 300 ms the lookup, contents included, is trusted...
+	?assertMatch({200, _, <<"one">>}, req("GET", "/a.txt")),
+	%% ...then the file is looked at again.
+	timer:sleep(400),
+	?assertMatch({200, _, <<"two!">>}, req("GET", "/a.txt")),
+	%% Missing files are remembered too, and reconfigure/1 forgets everything.
+	?assertMatch({404, _, _}, req("GET", "/b.txt")),
+	_ = twbs_test_lib:write_file(filename:dirname(File), "b.txt", <<"b">>),
+	?assertMatch({404, _, _}, req("GET", "/b.txt")),
+	ok = twbs:reconfigure(#{file_cache => 300}),
+	?assertMatch({200, _, <<"b">>}, req("GET", "/b.txt")),
+	%% Ranges come from the cached contents.
+	?assertMatch({206, _, <<"wo">>}, req("GET", "/a.txt", [{"Range", "bytes=1-2"}]))
+.
+
+no_file_cache(File)
+->
+	ok = file:write_file(File, <<"three">>),
+	?assertMatch({200, _, <<"three">>}, req("GET", "/a.txt")),
+	ok = file:write_file(File, <<"four">>),
+	?assertMatch({200, _, <<"four">>}, req("GET", "/a.txt"))
+.
+
+%% ---------------------------------------------------------------------
+%% Cache-Control for static files
+%% ---------------------------------------------------------------------
+
+cache_rules()
+->
+	Dir = twbs_test_lib:tmp_dir(),
+	_ = [twbs_test_lib:write_file(Dir, Name, <<"x">>) || Name <- ["assets/app.css", "fonts/a.woff2", "page.html"]],
+	Rules = [{"/assets/", 31536000}, {"*.WOFF2", "public, max-age=60, immutable"}],
+	with(#{docroot => Dir, cache_control => Rules}, fun cache_checks/0, []),
+	?assertEqual({error, {bad_option, cache_control}}, twbs:start(#{cache_control => [{"assets", 60}]})),
+	?assertEqual({error, {bad_option, cache_control}}, twbs:start(#{cache_control => [{"/a/", -1}]})),
+	?assertEqual({error, {bad_option, cache_control}}, twbs:start(#{cache_control => ["/a/"]}))
+.
+
+cache_checks()
+->
+	{200, Css, _} = req("GET", "/assets/app.css"),
+	?assertEqual(<<"public, max-age=31536000">>, header("cache-control", Css)),
+	?assertEqual(1, length([Name || {Name = <<"cache-control">>, _} <- Css])),
+	{200, Font, _} = req("GET", "/fonts/a.woff2"),
+	?assertEqual(<<"public, max-age=60, immutable">>, header("cache-control", Font)),
+	{200, Page, _} = req("GET", "/page.html"),
+	?assertEqual(<<"no-cache">>, header("cache-control", Page)),
+	%% A 304 carries the rule too; a 404 doesn't.
+	{304, Again, _} = req("GET", "/assets/app.css", [{"If-None-Match", header("etag", Css)}]),
+	?assertEqual(<<"public, max-age=31536000">>, header("cache-control", Again)),
+	{404, Missing, _} = req("GET", "/assets/gone.css"),
+	?assertNotEqual(<<"public, max-age=31536000">>, header("cache-control", Missing))
+.
+
+%% ---------------------------------------------------------------------
+%% Request ids and log formats
+%% ---------------------------------------------------------------------
+
+request_ids()
+->
+	{200, Given, Body} = req("GET", "/t/x", [{"X-Request-Id", "trace-42.a:b"}]),
+	?assertEqual(<<"trace-42.a:b">>, header("x-request-id", Given)),
+	?assertMatch(#{<<"route">> := [<<"x">>]}, json(Body)),
+	%% A new one when there is none, or the one sent isn't sane.
+	{200, New, _} = req("GET", "/t/x"),
+	?assertMatch(<<_:16/binary>>, header("x-request-id", New)),
+	{200, Odd, _} = req("GET", "/t/x", [{"X-Request-Id", "has space"}]),
+	?assertNotEqual(<<"has space">>, header("x-request-id", Odd)),
+	{200, Long, _} = req("GET", "/t/x", [{"X-Request-Id", lists:duplicate(129, $a)}]),
+	?assertMatch(<<_:16/binary>>, header("x-request-id", Long)),
+	%% Errors twbs answers itself carry one too.
+	{404, Missing, _} = req("GET", "/nothing"),
+	?assertMatch(<<_:16/binary>>, header("x-request-id", Missing)),
+	{400, Bad, _} = raw(<<"GET / HTTP/1.1
+
+">>),
+	?assertMatch(<<_:16/binary>>, header("x-request-id", Bad))
+.
+
+json_log()
+->
+	Log = filename:join(twbs_test_lib:tmp_dir(), "access.log"),
+	with(#{log_format => json, access_log => Log}, fun json_log/1, [Log]),
+	?assertEqual({error, {bad_option, log_format}}, twbs:start(#{log_format => yaml}))
+.
+
+json_log(Log)
+->
+	{200, _, _} = req("GET", "/t/x", [{"User-Agent", <<"eunit ", 255>>}, {"X-Request-Id", "json-1"}]),
+	ok = logger_std_h:filesync(twbs_access_log),
+	{ok, Text} = file:read_file(Log),
+	Lines = [json:decode(Line) || Line <- binary:split(Text, <<"
+">>, [global, trim_all])],
+	[Entry] = [Line || Line = #{<<"request_id">> := <<"json-1">>} <- Lines],
+	?assertMatch(#{
+		<<"type">> := <<"access">>,
+		<<"level">> := <<"notice">>,
+		<<"method">> := <<"GET">>,
+		<<"path">> := <<"/t/x">>,
+		<<"status">> := 200,
+		<<"client">> := <<"127.0.0.1">>,
+		<<"agent">> := <<"eunit ÿ"/utf8>>}, Entry),
+	?assertMatch(#{<<"time">> := <<_:4/binary, "-", _/binary>>, <<"ms">> := _, <<"bytes">> := _}, Entry)
+.
+
+%% ---------------------------------------------------------------------
+%% Path parameters
+%% ---------------------------------------------------------------------
+
+param_options()
+->
+	Routes = [{"/r/:id/things", twbs_test_handler}, {"/q/:id", twbs_demo}, {"/q/me", twbs_test_handler}],
+	#{routes => Routes, auth => [{"/r/:id/things/private", ["secret"]}]}
+.
+
+path_params()
+->
+	{200, _, Body} = req("GET", "/r/7/things/x/y"),
+	?assertMatch(#{<<"bindings">> := #{<<"id">> := <<"7">>}, <<"route">> := [<<"x">>, <<"y">>]}, json(Body)),
+	%% Decoded, like path_info.
+	{200, _, Spaced} = req("GET", "/r/a%20b/things"),
+	?assertMatch(#{<<"bindings">> := #{<<"id">> := <<"a b">>}, <<"route">> := []}, json(Spaced)),
+	?assertMatch({404, _, _}, req("GET", "/r/7")),
+	%% Of two routes as long, the one with more literal segments wins.
+	{200, _, Me} = req("GET", "/q/me/z"),
+	?assertMatch(#{<<"route">> := [<<"z">>], <<"bindings">> := #{}}, json(Me)),
+	?assertMatch({200, _, <<"<!DOCTYPE", _/binary>>}, req("GET", "/q/somebody")),
+	%% Auth prefixes take parameters too.
+	?assertMatch({401, _, _}, req("GET", "/r/9/things/private")),
+	?assertMatch({200, _, _}, req("GET", "/r/9/things/private", [?SECRET])),
+	?assertMatch({200, _, _}, req("GET", "/r/9/things/public")),
+	Listed = twbs:routes(),
+	?assert(lists:member({<<"/r/:id/things">>, twbs_test_handler}, Listed)),
+	%% /openapi.json writes the parameter as {id}.
+	{200, _, Spec} = req("GET", "/openapi.json"),
+	?assertMatch(#{<<"/r/{id}/things/items">> := _}, maps:get(<<"paths">>, json(Spec)))
+.
+
+%% ---------------------------------------------------------------------
+%% Middleware: two layers of twbs_test_middleware, outer then inner
+%% ---------------------------------------------------------------------
+
+middleware_options()
+->
+	Dir = twbs_test_lib:tmp_dir(),
+	_ = twbs_test_lib:write_file(Dir, "file.txt", <<"file">>),
+	Layers = [{twbs_test_middleware, "outer"}, {twbs_test_middleware, "inner"}],
+	#{middleware => Layers, auth => [{"/t/private", ["secret"]}], docroot => Dir}
+.
+
+middleware()
+->
+	%% Answers come back through the inner layer first, so outer's header ends up first.
+	{200, Headers, _} = req("GET", "/t/x"),
+	?assertEqual([<<"outer">>, <<"inner">>], layers(Headers)),
+	%% A rewrite happens before routing...
+	{200, _, Moved} = req("GET", "/old/y"),
+	?assertMatch(#{<<"route">> := [<<"y">>]}, json(Moved)),
+	%% ...and before auth, so it can't get round an auth prefix; the 401
+	%% still comes back through both layers.
+	{401, Denied, _} = req("GET", "/old/private"),
+	?assertEqual([<<"outer">>, <<"inner">>], layers(Denied)),
+	?assertMatch({200, _, _}, req("GET", "/old/private", [?SECRET])),
+	%% The first layer stops it, so no layer sees the answer on its way out.
+	{403, Blocked, _} = req("GET", "/t/x", [{"X-Block", "1"}]),
+	?assertEqual(<<"outer">>, header("x-blocked-by", Blocked)),
+	?assertEqual([], layers(Blocked)),
+	%% Static files and 404s go through it too.
+	{200, File, <<"file">>} = req("GET", "/file.txt"),
+	?assertEqual([<<"outer">>, <<"inner">>], layers(File)),
+	{404, Missing, _} = req("GET", "/nothing.txt"),
+	?assertEqual([<<"outer">>, <<"inner">>], layers(Missing)),
+	?assertMatch({500, _, _}, req("GET", "/t/x", [{"X-Crash", "1"}])),
+	%% /healthz comes before the middleware.
+	{200, Health, _} = req("GET", "/healthz"),
+	?assertEqual([], layers(Health)),
+	?assertEqual({error, {bad_middleware, lists}}, twbs:start(#{middleware => [lists]})),
+	?assertEqual({error, {bad_middleware, no_such_module}}, twbs:start(#{middleware => [no_such_module]})),
+	?assertEqual({error, {bad_option, middleware}}, twbs:start(#{middleware => [{"x", 1}]}))
+.
+
+layers(Headers) -> [Value || {<<"x-middleware">>, Value} <- Headers].
+
+%% ---------------------------------------------------------------------
+%% twbs_events
+%% ---------------------------------------------------------------------
+
+-define(WATCHED, [
+	[twbs, request, start],
+	[twbs, request, stop],
+	[twbs, handler, exception],
+	[twbs, connection, refused]]).
+
+monitoring_events()
+->
+	ok = twbs_events:attach(test_events, ?WATCHED, fun ?MODULE:forward_event/4, self()),
+	?assertEqual({error, already_exists}, twbs_events:attach(test_events, [], fun ?MODULE:forward_event/4, self())),
+	try
+		{200, _, _} = req("GET", "/t/x"),
+		{[twbs, request, start], #{monotonic_time := _}, StartMeta} = next_event(),
+		?assertMatch(#{method := 'GET', path := <<"/t/x">>}, StartMeta),
+		{[twbs, request, stop], #{duration := Duration, response_bytes := Bytes}, Meta} = next_event(),
+		?assert(Duration >= 0 andalso Bytes > 0),
+		?assertMatch(#{status := 200, client := {127, 0, 0, 1}, scheme := http}, Meta),
+		%% A handler that crashes: start, the exception, then the 500.
+		{500, _, _} = req("GET", "/t/crash"),
+		?assertMatch({[twbs, request, start], _, _}, next_event()),
+		?assertMatch({[twbs, handler, exception], _, #{module := twbs_test_handler, reason := boom}}, next_event()),
+		?assertMatch({[twbs, request, stop], _, #{status := 500}}, next_event())
+	after
+		ok = twbs_events:detach(test_events)
+	end,
+	?assertEqual({error, not_found}, twbs_events:detach(test_events)),
+	%% A handler that crashes is detached, and requests go on.
+	ok = twbs_events:attach(test_crash, [[twbs, request, stop]], fun ?MODULE:crash_event/4, none),
+	?assertMatch({200, _, _}, req("GET", "/t/x")),
+	timer:sleep(100),
+	?assertNot(lists:keymember(test_crash, 1, twbs_events:handlers())),
+	?assertMatch({200, _, _}, req("GET", "/t/x"))
+.
+
+refused_event()
+->
+	ok = twbs_events:attach(test_refused, [[twbs, connection, refused]], fun ?MODULE:forward_event/4, self()),
+	try
+		_First = kept_open(),
+		_Second = kept_open(),
+		Third = twbs_test_lib:open(),
+		ok = twbs_test_lib:send_req(Third, "GET", "/t/x", []),
+		{503, _, _} = twbs_test_lib:recv_response(Third),
+		?assertMatch({[twbs, connection, refused], _, #{reason := max_client_connections}}, next_event())
+	after
+		ok = twbs_events:detach(test_refused)
+	end
+.
+
+forward_event(Event, Measurements, Meta, Pid) -> Pid ! {event, Event, Measurements, Meta}.
+
+crash_event(_Event, _Measurements, _Meta, _Config) -> error(on_purpose).
+
+next_event()
+->
+	receive
+		{event, Event, Measurements, Meta} -> {Event, Measurements, Meta}
+	after 2000 -> timeout
+	end
 .
 
 %% ---------------------------------------------------------------------

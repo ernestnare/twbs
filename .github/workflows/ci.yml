@@ -1,0 +1,86 @@
+# Build, every test suite (fuzz tests included) and Dialyzer, on Linux,
+# Windows and macOS with OTP 27 and 28. The same as running
+#   erl -noshell -pa ebin -pa test -eval "twbs_dev:check()"
+# locally. Dialyzer's PLT takes a few minutes to build, so it is cached per
+# operating system and exact OTP version.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: ${{ matrix.os }}, OTP ${{ matrix.otp }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+        otp: ['27', '28']
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: beam
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+
+      - name: Dialyzer PLT cache
+        uses: actions/cache@v4
+        with:
+          path: .dialyzer.plt
+          key: plt-${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.beam.outputs.otp-version }}
+
+      # Compiles src/ and test/ with the Emakefile; twbs_dev:check() needs
+      # test/twbs_dev.beam to exist.
+      - name: Build
+        working-directory: home/makefile
+        run: erl -pa ../../ebin -make
+
+      - name: Tests and Dialyzer
+        run: erl -noshell -pa ebin -pa test -eval "twbs_dev:check()"
+
+      # Numbers from a quiet machine, for comparing versions; they never fail
+      # the build.
+      - name: Load test (short)
+        if: matrix.os == 'ubuntu-24.04' && matrix.otp == '28'
+        run: erl +Q 65536 -noshell -pa ebin -pa test -eval "twbs_load:run(#{seconds => 3, clients => 50, idle => 2000}), halt()"
+
+  # The rebar3 packaging: compile, every suite through rebar3, and a release
+  # that starts and answers.
+  rebar3:
+    name: rebar3, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '28'
+          rebar3-version: '3'
+
+      - name: Compile
+        run: rebar3 compile
+
+      - name: Tests
+        run: rebar3 eunit
+
+      - name: Release
+        run: rebar3 release
+
+      - name: Release starts and answers
+        if: runner.os == 'Linux'
+        run: |
+          _build/default/rel/twbs/bin/twbs daemon
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/healthz && break; sleep 1; done
+          curl -sf http://127.0.0.1:8080/healthz
+          _build/default/rel/twbs/bin/twbs stop
