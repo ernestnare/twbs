@@ -98,3 +98,30 @@ https_test()
 		ok = twbs:stop()
 	end
 .
+
+%% Run from a release, relative file names are taken from the release's
+%% root folder (a Windows service starts in ERTS's bin folder); absolute
+%% names and other values stay as they are.
+anchor_paths_test()
+->
+	Env = #{
+		access_log => "log/access.log",
+		users_file => "data/users.dets",
+		upload_dir => "uploads",
+		docroot => filename:absname("www"),
+		https => #{port => 8443, certfile => "certs/cert.pem", keyfile => filename:absname("key.pem")},
+		port => 8080},
+	Root = filename:absname("release"),
+	Anchored = twbs_app:anchor_paths(Env, Root),
+	?assertEqual(filename:join(Root, "log/access.log"), maps:get(access_log, Anchored)),
+	?assertEqual(filename:join(Root, "data/users.dets"), maps:get(users_file, Anchored)),
+	?assertEqual(filename:join(Root, "uploads"), maps:get(upload_dir, Anchored)),
+	?assertEqual(filename:absname("www"), maps:get(docroot, Anchored)),
+	Https = #{
+		port => 8443,
+		certfile => filename:join(Root, "certs/cert.pem"),
+		keyfile => filename:absname("key.pem")},
+	?assertEqual(Https, maps:get(https, Anchored)),
+	?assertEqual(8080, maps:get(port, Anchored)),
+	?assertEqual(#{access_log => false}, twbs_app:anchor_paths(#{access_log => false}, Root))
+.

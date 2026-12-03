@@ -16,6 +16,9 @@
 
 -export([start/2, stop/1, reload/0]).
 
+%% For the tests.
+-export([anchor_paths/2]).
+
 -define(KEYS, [
 	port, docroot, https, redirect, routes, openapi, validate, max_connections,
 	ip, auth, cors, access_log, limits, security_headers, hsts, trusted_proxies,
@@ -37,5 +40,50 @@ reload() -> twbs:reconfigure(maps:remove(users_file, config())).
 %% Only the keys that are set, so twbs keeps its own defaults for the rest.
 config()
 ->
-	maps:from_list([{Key, Value} || Key <- ?KEYS, {ok, Value} <- [application:get_env(twbs, Key)]])
+	Env = maps:from_list([{Key, Value} || Key <- ?KEYS, {ok, Value} <- [application:get_env(twbs, Key)]]),
+	case release_root() of
+		none -> Env;
+		Root -> anchor_paths(Env, Root)
+	end
 .
+
+%% Run from a release, relative file names in the environment are taken
+%% from the release's root folder, not from the folder the node happened
+%% to start in: a Windows service starts in ERTS's bin folder, which is
+%% no place for data or logs (and read-only for LocalService). Run from
+%% the project (erl -pa ebin), they stay relative to the folder erl was
+%% started in.
+release_root()
+->
+	Root = code:root_dir(),
+	case filelib:is_regular(filename:join([Root, "releases", "start_erl.data"])) of
+		true -> Root;
+		false -> none
+	end
+.
+
+-spec anchor_paths(map(), file:filename_all()) -> map().
+anchor_paths(Env, Root) -> maps:from_list([{Key, anchor(Key, Value, Root)} || {Key, Value} <- maps:to_list(Env)]).
+
+anchor(Key, Path, Root) when Key =:= docroot; Key =:= access_log; Key =:= users_file; Key =:= upload_dir
+->
+	absolute(Path, Root)
+;
+anchor(https, Https, Root) when is_map(Https)
+->
+	Keys = [Key || Key <- [certfile, keyfile, cacertfile], maps:is_key(Key, Https)],
+	Files = [{Key, absolute(maps:get(Key, Https), Root)} || Key <- Keys],
+	maps:merge(Https, maps:from_list(Files))
+;
+anchor(_Key, Value, _Root) -> Value.
+
+%% A relative file name joined to Root; anything else (an absolute name,
+%% or false for no access log) as it is.
+absolute(Path, Root) when is_list(Path); is_binary(Path)
+->
+	case filename:pathtype(Path) of
+		relative -> filename:join(Root, Path);
+		_ -> Path
+	end
+;
+absolute(Value, _Root) -> Value.

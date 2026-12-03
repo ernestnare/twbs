@@ -88,13 +88,14 @@ To deploy, build a release:
 - **Windows, or a machine without Erlang:** use `rebar3 as prod release`,
   which puts ERTS inside the release (`_build/prod/rel/twbs`). On Windows
   the release must carry its own ERTS: the start script takes the release
-  root from where ERTS is. `bin\twbs.cmd install` then `bin\twbs.cmd start`
-  runs it as a Windows service (administrator rights needed), and
-  `bin\twbs.cmd console` runs it in a werl window.
+  root from where ERTS is. `install-service.ps1` runs it as a Windows
+  service (see below), and `bin\twbs.cmd console` runs it in a werl window.
 
 The release's `sys.config` comes from `config/sys.config`. Relative paths
-in it (`log/`, `data/`) are taken from the folder the node starts in: for
-the Windows service, the release folder.
+in it (`docroot`, `access_log`, `users_file`, `upload_dir` and the HTTPS
+certificate files) are resolved against the release's root folder,
+wherever the node starts (a Windows service starts in ERTS's `bin`
+folder).
 
 Its `vm.args` comes from `config/vm.args`, which keeps Erlang distribution
 and epmd on loopback. **Replace its cookie before running a release**:
@@ -108,10 +109,28 @@ $cookie = -join ($bytes | ForEach-Object { $_.ToString("x2") })
 (Get-Content releases\0.4.0\vm.args) -replace 'REPLACE_WITH_A_RANDOM_COOKIE', $cookie | Set-Content releases\0.4.0\vm.args
 ```
 
-To run it as a Windows service, copy `_build/prod/rel/twbs` somewhere
-stable (a `rebar3` clean wipes `_build`), replace the cookie, then, as
-administrator, run `bin\twbs.cmd install` and `bin\twbs.cmd start`. The
-service is named `twbs_0.4.0` and runs as LocalSystem.
+To run it as a Windows service, copy `_build/prod/rel/twbs` to a folder
+only administrators can change, such as `C:\ProgramData\twbs` (not under
+`_build`: a `rebar3` clean wipes it). Then, from a PowerShell opened with
+"Run as administrator":
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\ProgramData\twbs\install-service.ps1
+```
+
+The script, which every release has in its root folder, replaces the
+placeholder cookie with a random one, so you need not do it yourself.
+Then it:
+
+- locks the folder down: administrators and SYSTEM have full control;
+  LocalService may read it and write only to `data\` and `log\`; other
+  users get nothing, since `vm.args` holds the cookie;
+- installs the service `twbs_0.4.0`, set to start with Windows, run as
+  `NT AUTHORITY\LocalService` and restart the node if it dies;
+- starts it and waits for `/healthz`.
+
+It writes what it did to `install.log`. `uninstall-service.ps1` stops
+and removes the service.
 
 The app's metadata lives in `src/twbs.app.src`. Both builds turn it into
 `ebin/twbs.app`: rebar3 under `_build`, and `twbs_dev:build()` in the
