@@ -19,7 +19,8 @@
 %%
 %% Options (upgrade/4)
 %% -------
-%%   max_frame     => 1048576   bytes in one message, fragments together; more closes with 1009
+%%   max_frame     => 1048576   bytes in one message, fragments together; more closes with 1009.
+%%                              Each fragment counts 64 bytes on top of its payload
 %%   ping_interval => 30000     ms between pings; a client silent for two in a row is dropped
 %%   origins       => same_host   which Origin a browser's handshake may carry:
 %%                    same_host     the page must come from the host it connects to
@@ -51,6 +52,7 @@
 -define(GUID, <<"258EAFA5-E914-47DA-95CA-C5AB0DC85B11">>).
 -define(DEFAULTS, #{max_frame => 1048576, ping_interval => 30000, origins => same_host}).
 -define(CLOSE_WAIT, 1000).           % ms to wait for the client's close frame
+-define(FRAGMENT_COST, 64).          % bytes each fragment counts toward max_frame, besides its payload
 -define(LOG, #{domain => [twbs]}).
 
 %% Opcodes
@@ -226,12 +228,15 @@ frame({Fin, Op, Payload}, W = #ws{message = none}) when Op =:= ?TEXT; Op =:= ?BI
 	end,
 	case Fin of
 		1 -> deliver(Type, Payload, W);
-		0 -> next(W#ws{message = {Type, [Payload], byte_size(Payload)}})
+		0 -> next(W#ws{message = {Type, [Payload], byte_size(Payload) + ?FRAGMENT_COST}})
 	end
 ;
+%% Every fragment kept costs memory, an empty one too, so each counts
+%% ?FRAGMENT_COST bytes on top of its payload: otherwise a client could send
+%% empty fragments for ever without reaching max_frame.
 frame({Fin, ?CONTINUATION, Payload}, W = #ws{message = {Type, Parts, Size}, max_frame = Max})
 ->
-	Total = Size + byte_size(Payload),
+	Total = Size + byte_size(Payload) + ?FRAGMENT_COST,
 	case {Total > Max, Fin} of
 		{true, _} -> close(W, 1009, <<>>, too_big);
 		{false, 1} -> deliver(Type, iolist_to_binary(lists:reverse([Payload | Parts])), W#ws{message = none});

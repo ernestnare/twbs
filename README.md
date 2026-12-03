@@ -271,7 +271,9 @@ implements `init/1`, `handle_frame/2`, `handle_info/2` and, optionally,
 `{stop, State}`. Other processes reach the client by sending the
 connection process a message, which `handle_info/2` turns into a reply. See
 `src/twbs_ws.erl` for the options: message size, ping interval, and allowed
-origins.
+origins. The message size (`max_frame`, 1 MB) covers a message's
+fragments together, each counting 64 bytes on top of its payload, so a
+client can't hold memory with endless empty fragments.
 
 By default a browser may open a WebSocket only from a page on the same
 host (`origins => same_host`); other sites get 403, so they can't open one

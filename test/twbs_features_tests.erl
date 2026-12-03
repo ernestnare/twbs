@@ -827,6 +827,11 @@ websocket_errors()
 ->
 	?assertEqual(1000, close_code({frame, 1, <<"stop">>})),
 	?assertEqual(1009, close_code({frame, 2, binary:copy(<<"x">>, 1001)})),
+	%% Empty fragments count toward max_frame too, so they can't go on for
+	%% ever: 100 of them pass 1000 bytes.
+	Start = <<0:1, 0:3, 2:4, 1:1, 1:7, 0:32, "x">>,
+	Empty = <<0:1, 0:3, 0:4, 1:1, 0:7, 0:32>>,
+	?assertEqual(1009, close_code({raw, [Start, binary:copy(Empty, 100)]})),
 	?assertEqual(1007, close_code({frame, 1, <<255, 254>>})),
 	?assertEqual(1011, close_code({frame, 1, <<"crash">>})),
 	%% Frames from a client must be masked.
