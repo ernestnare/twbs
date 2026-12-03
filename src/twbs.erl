@@ -97,7 +97,10 @@
 %%                 header_timeout => 10000,   ms from request line to last header
 %%                 body_timeout => 60000,     ms for the whole body
 %%                 drain_timeout => 3000,     ms on stop for requests in progress
-%%                 handler_timeout => 30000}  ms for a handler's answer, then 504
+%%                 handler_timeout => 30000,  ms for a handler's answer, then 504
+%%                 send_timeout => 30000}     ms one write may wait on a client
+%%                                            that doesn't read, then the
+%%                                            connection is closed
 %%                                only the ones given change
 %%   security_headers => true     nosniff, X-Frame-Options, frame-ancestors
 %%                                and Referrer-Policy on every response
@@ -124,8 +127,10 @@
 %%                                /metrics applies to it
 %%   validate_responses => false  log handler answers that don't match their
 %%                                OpenAPI description (twbs_validate.erl)
-%%   upload_dir => "%TEMP%/twbs_uploads"
-%%                                where uploads over max_body are written;
+%%   upload_dir => "~/.cache/twbs/uploads" (the user's own cache folder)
+%%                                where uploads over max_body are written; on
+%%                                Linux and macOS it must be a real folder
+%%                                this user owns, and is set to mode 0700;
 %%                                upload_* files there untouched for an hour
 %%                                are removed at start and every hour
 %%
@@ -232,7 +237,12 @@
 %% Security
 %% --------
 %% Listening on loopback keeps other machines out; ip => any opens the
-%% server to the network. Paths under an auth prefix need a bearer token,
+%% server to the network. Static paths must match the names on disk
+%% exactly, letter case included, so on Windows and macOS other spellings
+%% and 8.3 short names can't get round auth or the hidden-file rule.
+%% Requests with two Content-Length or Transfer-Encoding headers get 400
+%% (request smuggling), and handlers' headers may not contain line breaks
+%% (response splitting). Paths under an auth prefix need a bearer token,
 %% or get 401 with WWW-Authenticate; /openapi.json marks them so Swagger UI
 %% shows an Authorize button. CORS preflight requests (OPTIONS with an
 %% Origin) are answered by twbs before auth, as browsers send them without
@@ -760,7 +770,7 @@ session_options(Session)
 		{max_age, fun is_positive/1},
 		{secure, fun is_secure/1},
 		{same_site, fun is_same_site/1},
-		{cookie, fun is_text/1},
+		{cookie, fun is_cookie_name/1},
 		{path, fun is_text/1}],
 	case maps:keys(maps:without(Known, Session)) of
 		[Key | _] -> {error, {unknown_session_option, Key}};
@@ -774,6 +784,9 @@ session_options(Session)
 .
 
 is_positive(Value) -> is_integer(Value) andalso Value > 0.
+
+is_cookie_name(auto) -> true;
+is_cookie_name(Name) -> is_text(Name).
 
 is_secure(Value) -> Value =:= auto orelse is_boolean(Value).
 

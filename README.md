@@ -165,7 +165,7 @@ beats `/users/:id`). The request map holds:
 | `form`, `parts` | after OpenAPI validation of form data: the fields, and the parts |
 | `body_file` | for uploads over `max_body`: the file the body is in |
 | `bindings` | the route's `:name` segments |
-| `request_id` | the client's or proxy's `X-Request-Id` if it is sane, else a new one; also sent back |
+| `request_id` | a trusted proxy's `X-Request-Id` if it is sane, else a new one; also sent back |
 | `session`, `csrf_token` | with the `session` and `csrf` options |
 
 A handler that crashes, returns something else, or takes longer than
@@ -207,6 +207,11 @@ connection process a message, which `handle_info/2` turns into a reply. See
 `src/twbs_ws.erl` for the options: message size, ping interval, and allowed
 origins.
 
+By default a browser may open a WebSocket only from a page on the same
+host (`origins => same_host`); other sites get 403, so they can't open one
+with your users' cookies. `origins => ["https://app.example.com"]` allows
+just those, and `any` allows all.
+
 ### Uploads
 
 Bodies up to `max_body` (1 MB) arrive in `body`. Bigger ones, up to
@@ -240,7 +245,10 @@ twbs_session:put(Req, Session#{<<"user">> => 42}, {200, Headers, Body})
 ```
 
 A session is signed, not encrypted: the browser can read it but not change
-it. With `csrf => true`, every request has a `csrf_token`. Put it in a form's
+it. Over HTTPS the cookies are named `__Host-twbs_session` and
+`__Host-twbs_csrf`, which browsers accept only from this exact host over
+HTTPS, so a sibling subdomain can't plant them. The CSRF token a page gets
+is masked differently in every response, so gzip can't leak it (BREACH). With `csrf => true`, every request has a `csrf_token`. Put it in a form's
 hidden `_csrf` field, or send it in an `X-CSRF-Token` header. A POST, PUT,
 PATCH or DELETE that carries cookies without the right token gets 403. See
 `src/twbs_session.erl` and `src/twbs_csrf.erl`.
@@ -263,7 +271,10 @@ twbs:start(#{middleware => [powered_by, {my_auth, #{realm => "admin"}}]}).
 ```
 
 `request(Req, Opts)` returns `{continue, Req}` or `{stop, Response}`, and
-`response(Req, Response, Opts)` returns the response. Requests pass
+`response(Req, Response, Opts)` returns the response. Headers from
+handlers and middleware must not contain line breaks: such an answer
+becomes a 500, so user input copied into a header can't add headers of
+its own. Requests pass
 through the middleware in order and answers come back in reverse. They
 run before auth, so a middleware that rewrites the path can't get round
 an auth prefix. See `src/twbs_middleware.erl`.
@@ -364,14 +375,15 @@ go in `config/sys.config`.
 | `health` | `true` | `/healthz` |
 | `metrics` | `false` | `/metrics` |
 | `access_log` | `false` | a file, rotated at 10 MB |
-| `upload_dir` | temp folder `/twbs_uploads` | where large uploads go |
+| `upload_dir` | the user's cache folder (`~/.cache/twbs/uploads`, `%LOCALAPPDATA%\twbs\Cache\uploads`) | where large uploads go; on Linux and macOS it must be a real folder you own, and is set to mode 0700 |
 | `limits` | see below | sizes and time limits |
 
 `limits` changes only the keys you give: `max_body` (1 MB), `max_upload`
 (1 MB, so large uploads are off until you raise it),
 `max_client_connections` (64), `max_header_size` (32 KB), `max_headers`
 (100), `idle_timeout` (30 s), `header_timeout` (10 s), `body_timeout`
-(60 s), `drain_timeout` (3 s) and `handler_timeout` (30 s). Times are in
+(60 s), `drain_timeout` (3 s), `handler_timeout` (30 s) and `send_timeout`
+(30 s, how long one write may wait on a client that doesn't read). Times are in
 milliseconds.
 
 A wrong option is caught at start: `{error, {bad_option, Key}}`,

@@ -43,7 +43,8 @@
 	header_timeout => 10000,         % request line in -> all headers in
 	body_timeout => 60000,           % headers in -> whole body in
 	drain_timeout => 3000,           % on stop: for requests in progress to finish
-	handler_timeout => 30000}).      % for a handler's answer, then 504
+	handler_timeout => 30000,        % for a handler's answer, then 504
+	send_timeout => 30000}).         % for one write to a client that doesn't read
 
 -define(SECURITY_HEADERS, [
 	{"X-Content-Type-Options", "nosniff"},

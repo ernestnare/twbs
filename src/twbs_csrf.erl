@@ -21,7 +21,15 @@
 %% The token is a random value signed with the secret, kept in the
 %% twbs_csrf cookie (readable by the page's scripts, so they can send it).
 %% Another site can neither read the cookie nor make up a token that
-%% matches it.
+%% matches it. Over HTTPS the cookie is __Host-twbs_csrf: browsers take
+%% such a cookie only from this very host over HTTPS, so a sibling
+%% subdomain, or someone on the network rewriting plain HTTP, can't plant
+%% a token pair of their own.
+%%
+%% csrf_token in Req is the token masked with fresh random bytes, so every
+%% page carries it differently and a compressed page can't give it away
+%% bit by bit (BREACH). Both forms are taken back: the masked one from a
+%% page, and the cookie's own value from a script.
 
 -behaviour(twbs_middleware).
 
@@ -31,6 +39,7 @@
 -export([request/2, response/3]).
 
 -define(COOKIE, <<"twbs_csrf">>).
+-define(HOST_COOKIE, <<"__Host-twbs_csrf">>).
 -define(FIELD, <<"_csrf">>).
 -define(HEADER, <<"x-csrf-token">>).
 -define(SAFE, ['GET', 'HEAD', 'OPTIONS', <<"TRACE">>]).
@@ -41,28 +50,66 @@ token(Req) -> maps:get(csrf_token, Req, undefined).
 -spec request(twbs:request(), term()) -> {continue, twbs:request()} | {stop, twbs:response()}.
 request(Req = #{method := Method, headers := Headers}, _Opts)
 ->
-	Existing = valid(twbs_cookie:get(?COOKIE, Req)),
+	Existing = valid(twbs_cookie:get(cookie_name(Req), Req)),
 	Token = case Existing of
 		undefined -> new_token();
 		_ -> Existing
 	end,
-	Next = Req#{csrf_token => Token},
-	case not needs_token(Method, Headers) orelse (Existing =/= undefined andalso submitted(Req) =:= Existing) of
+	Next = Req#{csrf_token => mask(Token)},
+	case not needs_token(Method, Headers) orelse (Existing =/= undefined andalso brought_back(Req, Existing)) of
 		true -> {continue, Next};
 		false -> {stop, twbs_http:error_page(403, twbs_http:error_format(Headers))}
 	end
 .
 
+%% The token the request carries, masked or not, against the cookie's, in
+%% constant time.
+brought_back(Req, Token)
+->
+	case submitted(Req) of
+		Submitted when is_binary(Submitted) -> same(Submitted, Token) orelse same(unmask(Submitted), Token);
+		undefined -> false
+	end
+.
+
+same(A, B) when is_binary(A), is_binary(B), byte_size(A) =:= byte_size(B) -> crypto:hash_equals(A, B);
+same(_A, _B) -> false.
+
+cookie_name(#{scheme := https}) -> ?HOST_COOKIE;
+cookie_name(_Req) -> ?COOKIE.
+
+%% base64url of Pad followed by Pad xor Token, with a new Pad each time.
+mask(Token)
+->
+	Pad = crypto:strong_rand_bytes(byte_size(Token)),
+	base64:encode(<<Pad/binary, (crypto:exor(Pad, Token))/binary>>, #{mode => urlsafe, padding => false})
+.
+
+unmask(Masked)
+->
+	try base64:decode(Masked, #{mode => urlsafe, padding => false}) of
+		Bytes when byte_size(Bytes) rem 2 =:= 0, byte_size(Bytes) > 0
+		->
+			Half = byte_size(Bytes) div 2,
+			<<Pad:Half/binary, Xored/binary>> = Bytes,
+			crypto:exor(Pad, Xored);
+		_ -> undefined
+	catch
+		_:_ -> undefined
+	end
+.
+
 %% A new token goes out as the cookie with the answer.
 -spec response(twbs:request(), twbs:response(), term()) -> twbs:response().
-response(Req = #{csrf_token := Token}, Response = {Status, Headers, Body}, _Opts)
+response(Req = #{csrf_token := Masked}, Response = {Status, Headers, Body}, _Opts)
 ->
-	case twbs_cookie:get(?COOKIE, Req) of
+	Token = unmask(Masked),
+	case twbs_cookie:get(cookie_name(Req), Req) of
 		Token -> Response;
 		_
 		->
 			Secure = maps:get(scheme, Req, http) =:= https,
-			Cookie = twbs_cookie:set(?COOKIE, Token, #{http_only => false, secure => Secure}),
+			Cookie = twbs_cookie:set(cookie_name(Req), Token, #{http_only => false, secure => Secure}),
 			{Status, [Cookie | Headers], Body}
 	end
 ;

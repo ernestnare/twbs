@@ -21,7 +21,12 @@
 %% -------
 %%   max_frame     => 1048576   bytes in one message, fragments together; more closes with 1009
 %%   ping_interval => 30000     ms between pings; a client silent for two in a row is dropped
-%%   origins       => any | ["https://example.com"]   Origin headers allowed (browsers send one)
+%%   origins       => same_host   which Origin a browser's handshake may carry:
+%%                    same_host     the page must come from the host it connects to
+%%                    ["https://app.example.com"]   just these
+%%                    any           every one; only for sockets that don't rely on
+%%                                  cookies, as any site could open them as the user
+%%   Clients other than browsers send no Origin and are let in either way.
 %%
 %% Browsers can't add an Authorization header to a WebSocket, so a route
 %% under an auth prefix can only be reached by other clients.
@@ -32,7 +37,10 @@
 
 -type frame() :: {text, iodata()} | {binary, iodata()}.
 -type result() :: {ok, term()} | {reply, frame() | [frame()], term()} | {stop, term()}.
--type options() :: #{max_frame => pos_integer(), ping_interval => pos_integer(), origins => any | [iodata()]}.
+-type options() :: #{
+	max_frame => pos_integer(),
+	ping_interval => pos_integer(),
+	origins => same_host | any | [iodata()]}.
 
 -callback init(Arg :: term()) -> result().
 -callback handle_frame({text | binary, binary()}, State :: term()) -> result().
@@ -41,7 +49,7 @@
 -optional_callbacks([terminate/2]).
 
 -define(GUID, <<"258EAFA5-E914-47DA-95CA-C5AB0DC85B11">>).
--define(DEFAULTS, #{max_frame => 1048576, ping_interval => 30000, origins => any}).
+-define(DEFAULTS, #{max_frame => 1048576, ping_interval => 30000, origins => same_host}).
 -define(CLOSE_WAIT, 1000).           % ms to wait for the client's close frame
 -define(LOG, #{domain => [twbs]}).
 
@@ -99,7 +107,7 @@ check(Req = #{method := Method, headers := Headers}, #{origins := Origins})
 		{400, lists:member(<<"upgrade">>, connection_tokens(Headers))},
 		{400, twbs_text:lower(header(<<"upgrade">>, Headers)) =:= <<"websocket">>},
 		{426, header(<<"sec-websocket-version">>, Headers) =:= <<"13">>},
-		{403, origin_allowed(header(<<"origin">>, Headers), Origins)},
+		{403, origin_allowed(header(<<"origin">>, Headers), Origins, header(<<"host">>, Headers))},
 		{400, key_ok(Key)}],
 	case [Status || {Status, false} <- Checks] of
 		[] -> {ok, Key};
@@ -122,10 +130,19 @@ connection_tokens(Headers)
 	[twbs_text:lower(twbs_text:trim(Token)) || Value <- Values, Token <- binary:split(Value, <<",">>, [global])]
 .
 
-%% Clients other than browsers send no Origin.
-origin_allowed(_Origin, any) -> true;
-origin_allowed(<<>>, _Origins) -> true;
-origin_allowed(Origin, Origins)
+%% Clients other than browsers send no Origin. A page on another site can
+%% open a WebSocket here with the user's cookies, so by default its Origin
+%% must name the host (and port) the request came to.
+origin_allowed(_Origin, any, _Host) -> true;
+origin_allowed(<<>>, _Origins, _Host) -> true;
+origin_allowed(Origin, same_host, Host)
+->
+	case binary:split(twbs_text:lower(Origin), <<"://">>) of
+		[_Scheme, Authority] -> Authority =:= twbs_text:lower(Host);
+		_ -> false
+	end
+;
+origin_allowed(Origin, Origins, _Host)
 ->
 	lists:member(twbs_text:lower(Origin), [twbs_text:lower(Allowed) || Allowed <- Origins])
 .

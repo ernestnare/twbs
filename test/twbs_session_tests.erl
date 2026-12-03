@@ -129,8 +129,16 @@ csrf()
 	Cookie = set_cookie(<<"twbs_csrf">>, Got),
 	%% Readable by scripts, so a page can send it back.
 	?assertEqual(nomatch, binary:match(Cookie, <<"HttpOnly">>)),
-	?assertEqual(Token, cookie_value(Cookie)),
-	Jar = {"Cookie", ["twbs_csrf=", Token]},
+	Raw = cookie_value(Cookie),
+	%% The page's token is masked, freshly for every answer (BREACH).
+	?assertNotEqual(Raw, Token),
+	Jar = {"Cookie", ["twbs_csrf=", Raw]},
+	{200, _, Again1} = req("GET", "/t/session", [Jar]),
+	#{<<"csrf">> := Token1} = json:decode(Again1),
+	?assertNotEqual(Token, Token1),
+	%% Either masked token, or the cookie's own value, is taken back.
+	?assertMatch({200, _, _}, req("POST", "/t/x", [Jar, {"X-CSRF-Token", Token1}], <<"{}">>)),
+	?assertMatch({200, _, _}, req("POST", "/t/x", [Jar, {"X-CSRF-Token", Raw}], <<"{}">>)),
 	%% With cookies, an unsafe method needs the token back...
 	?assertMatch({403, _, _}, req("POST", "/t/x", [Jar, ?JSON], <<"{}">>)),
 	?assertMatch({403, _, _}, req("POST", "/t/x", [Jar, {"X-CSRF-Token", "wrong"}], <<"{}">>)),

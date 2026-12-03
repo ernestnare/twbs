@@ -22,7 +22,9 @@
 %%
 %% Options (session => #{...})
 %% -------
-%%   cookie    => "twbs_session"
+%%   cookie    => auto       __Host-twbs_session over HTTPS (browsers then take
+%%                            it only from this very host, over HTTPS), else
+%%                            twbs_session; or a name of your own
 %%   max_age   => 604800     seconds the session lasts after each put/3
 %%   secure    => auto       true over HTTPS (auto), or always true / false
 %%   same_site => lax        lax | strict | none
@@ -38,7 +40,7 @@
 -export_type([options/0]).
 
 -type options() :: #{
-	cookie => iodata(),
+	cookie => auto | iodata(),
 	max_age => pos_integer(),
 	secure => auto | boolean(),
 	same_site => lax | strict | none,
@@ -47,7 +49,7 @@
 -define(SECRET, {twbs, secret}).
 -define(CONFIG, {?MODULE, config}).
 -define(DEFAULTS, #{
-	cookie => <<"twbs_session">>,
+	cookie => auto,
 	max_age => 604800,
 	secure => auto,
 	same_site => lax,
@@ -65,7 +67,8 @@ get(Req) -> maps:get(session, Req, #{}).
 -spec put(twbs:request(), map(), twbs:response()) -> twbs:response().
 put(Req, Data, {Status, Headers, Body}) when is_map(Data)
 ->
-	Config = #{cookie := Name, max_age := Age} = config(),
+	Config = #{max_age := Age} = config(),
+	Name = cookie_name(Req, Config),
 	Expires = erlang:system_time(second) + Age,
 	Value = sign(base64url(iolist_to_binary(json:encode(#{d => Data, e => Expires})))),
 	case byte_size(Value) > ?MAX_COOKIE of
@@ -77,7 +80,8 @@ put(Req, Data, {Status, Headers, Body}) when is_map(Data)
 -spec clear(twbs:request(), twbs:response()) -> twbs:response().
 clear(Req, {Status, Headers, Body})
 ->
-	Config = #{cookie := Name} = config(),
+	Config = config(),
+	Name = cookie_name(Req, Config),
 	{Status, [twbs_cookie:delete(Name, cookie_options(Req, Config)) | Headers], Body}
 .
 
@@ -129,7 +133,7 @@ verify(_Value) -> error.
 
 read(Req)
 ->
-	#{cookie := Name} = config(),
+	Name = cookie_name(Req, config()),
 	case verify(twbs_cookie:get(Name, Req)) of
 		{ok, Payload} -> decode(Payload);
 		error -> #{}
@@ -175,10 +179,22 @@ cookie_options(Req, #{max_age := Age, same_site := SameSite, path := Path, secur
 	#{max_age => Age, same_site => SameSite, path => Path, secure => secure(Secure, Req)}
 .
 
+%% __Host- cookies must be Secure, with Path=/ and no Domain.
+cookie_name(Req, #{cookie := auto, path := <<"/">>, secure := Secure})
+->
+	case secure(Secure, Req) of
+		true -> <<"__Host-twbs_session">>;
+		false -> <<"twbs_session">>
+	end
+;
+cookie_name(_Req, #{cookie := auto}) -> <<"twbs_session">>;
+cookie_name(_Req, #{cookie := Name}) -> Name.
+
 secure(auto, Req) -> maps:get(scheme, Req, http) =:= https;
 secure(Secure, _Req) -> Secure.
 
 base64url(Bytes) -> base64:encode(Bytes, #{mode => urlsafe, padding => false}).
 
+as_binary(cookie, auto) -> auto;
 as_binary(Key, Value) when Key =:= cookie; Key =:= path -> iolist_to_binary(Value);
 as_binary(_Key, Value) -> Value.

@@ -29,7 +29,8 @@ features_test_()
 		{"events for monitoring", ?_test(with(#{}, fun monitoring_events/0))},
 		{"middleware in order, before auth", ?_test(with(middleware_options(), fun middleware/0))},
 		{"path parameters in routes and auth", ?_test(with(param_options(), fun path_params/0))},
-		{"request ids", ?_test(with(#{}, fun request_ids/0))},
+		{"request ids", ?_test(with(#{trusted_proxies => [{127, 0, 0, 1}]}, fun request_ids/0))},
+		{"request ids from clients replaced", ?_test(with(#{}, fun untrusted_request_ids/0))},
 		{"Cache-Control rules for static files", ?_test(cache_rules())},
 		{"static file lookups cached for file_cache ms", ?_test(file_cache())},
 		{"virtual hosts", ?_test(virtual_hosts())},
@@ -407,6 +408,14 @@ cache_checks()
 %% Request ids and log formats
 %% ---------------------------------------------------------------------
 
+%% A client that isn't a trusted proxy can't choose its id.
+untrusted_request_ids()
+->
+	{200, Given, _} = req("GET", "/t/x", [{"X-Request-Id", "trace-42"}]),
+	?assertMatch(<<_:16/binary>>, header("x-request-id", Given)),
+	?assertNotEqual(<<"trace-42">>, header("x-request-id", Given))
+.
+
 request_ids()
 ->
 	{200, Given, Body} = req("GET", "/t/x", [{"X-Request-Id", "trace-42.a:b"}]),
@@ -431,7 +440,7 @@ request_ids()
 json_log()
 ->
 	Log = filename:join(twbs_test_lib:tmp_dir(), "access.log"),
-	with(#{log_format => json, access_log => Log}, fun json_log/1, [Log]),
+	with(#{log_format => json, access_log => Log, trusted_proxies => [{127, 0, 0, 1}]}, fun json_log/1, [Log]),
 	?assertEqual({error, {bad_option, log_format}}, twbs:start(#{log_format => yaml}))
 .
 
@@ -935,11 +944,7 @@ old_file(Dir, Name, Time)
 	File
 .
 
-upload_files()
-->
-	Base = os:getenv("TEMP", os:getenv("TMPDIR", "/tmp")),
-	lists:sort(filelib:wildcard(filename:join([Base, "twbs_uploads", "*"])))
-.
+upload_files() -> lists:sort(filelib:wildcard(filename:join(twbs_router:default_upload_dir(), "*"))).
 
 multipart()
 ->

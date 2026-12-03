@@ -133,7 +133,11 @@ request_hook(Module, Req, Opts)
 
 %% What a response hook gets may hold a static file ({file, ...}) as its
 %% body, which handlers can't return; passing it on is fine.
-hook_response(Response = {Status, Headers, {file, _, _, _}}) when is_integer(Status), is_list(Headers) -> Response;
+hook_response(Response = {Status, Headers, {file, _, _, _}}) when is_integer(Status), is_list(Headers)
+->
+	ok = check_headers(Headers),
+	Response
+;
 hook_response(Response) -> check_response(Response).
 
 %% function_exported/3 says false for a module that isn't loaded yet.
@@ -236,7 +240,18 @@ cache_rule_fits({suffix, Ext}, Path)
 
 receive_upload(Req = #{upload := {Conn, Len}, headers := Headers}, #{body_timeout := Timeout}, Dir)
 ->
-	File = upload_file(Dir),
+	case private_dir(Dir) of
+		ok -> spool_upload(Req, Conn, Len, Headers, Timeout, upload_file(Dir));
+		{error, Reason}
+		->
+			logger:error("twbs: upload_dir ~ts can't be used: ~p", [Dir, Reason], ?LOG),
+			{error, 500}
+	end
+;
+receive_upload(Req, _Limits, _Dir) -> {ok, Req}.
+
+spool_upload(Req, Conn, Len, Headers, Timeout, File)
+->
 	case file:open(File, [write, raw, binary]) of
 		{ok, Fd}
 		->
@@ -256,8 +271,27 @@ receive_upload(Req = #{upload := {Conn, Len}, headers := Headers}, #{body_timeou
 			logger:error("twbs: can't write upload file ~ts: ~p", [File, Reason], ?LOG),
 			{error, 500}
 	end
-;
-receive_upload(Req, _Limits, _Dir) -> {ok, Req}.
+.
+
+%% Uploads may hold anything, so their folder must be this user's alone.
+%% On Linux and macOS a folder in a place others can write to (as /tmp
+%% is) could have been made, or linked elsewhere, by another user, to read
+%% or swap the uploads: it must be a real folder, and setting it to 0700
+%% only works for its owner. Windows keeps the default, in the user's own
+%% AppData, private through its permissions.
+private_dir(Dir)
+->
+	_ = filelib:ensure_dir(filename:join(Dir, "x")),
+	case {os:type(), file:read_link_info(Dir)} of
+		{_, {ok, #file_info{type = symlink}}} -> {error, symlink};
+		{_, {ok, #file_info{type = directory}}} -> owner_only(os:type(), Dir);
+		{_, {ok, _}} -> {error, not_a_folder};
+		{_, {error, Reason}} -> {error, Reason}
+	end
+.
+
+owner_only({win32, _}, _Dir) -> ok;
+owner_only(_Unix, Dir) -> file:change_mode(Dir, 8#700).
 
 %% Exactly Left bytes, so nothing after the body ends up in the file.
 spool(_Conn, _Fd, 0, _Deadline) -> ok;
@@ -275,15 +309,17 @@ spool(Conn, Fd, Left, Deadline)
 	end
 .
 
+%% Random, so no one can guess the next upload's name.
 upload_file(Dir)
 ->
-	Name = io_lib:format("upload_~B_~B", [os:system_time(microsecond), erlang:unique_integer([positive])]),
-	File = filename:join(Dir, lists:flatten(Name)),
-	_ = filelib:ensure_dir(File),
-	File
+	Name = "upload_" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12), lowercase)),
+	filename:join(Dir, Name)
 .
 
-default_upload_dir() -> filename:join(os:getenv("TEMP", os:getenv("TMPDIR", "/tmp")), "twbs_uploads").
+%% The user's own cache folder, never a shared one such as /tmp:
+%% ~/.cache/twbs/uploads, ~/Library/Caches/twbs/uploads, or
+%% %LOCALAPPDATA%\twbs\Cache\uploads.
+default_upload_dir() -> filename:join(filename:basedir(user_cache, "twbs"), "uploads").
 
 %% A file in use is written to, or handed to a handler, within body_timeout
 %% plus handler_timeout; older ones were left by a VM that went down in
@@ -526,21 +562,50 @@ validate_request(true, Module, Req)
 ;
 validate_request(false, _Module, _Req) -> {ok, #{}}.
 
-check_response(Response = {101, Headers, {websocket, Module, _Arg, Opts}})
+check_response(Response)
+->
+	Checked = {_, Headers, _} = check_shape(Response),
+	ok = check_headers(Headers),
+	Checked
+.
+
+check_shape(Response = {101, Headers, {websocket, Module, _Arg, Opts}})
 	when is_list(Headers), is_atom(Module), is_map(Opts)
 ->
 	Response
 ;
-check_response(Response = {Status, Headers, {stream, Producer}})
+check_shape(Response = {Status, Headers, {stream, Producer}})
 	when is_integer(Status), Status >= 200, Status =< 599, is_list(Headers), is_function(Producer, 1)
 ->
 	Response
 ;
-check_response({Status, Headers, Body}) when is_integer(Status), Status >= 200, Status =< 599, is_list(Headers)
+check_shape({Status, Headers, Body}) when is_integer(Status), Status >= 200, Status =< 599, is_list(Headers)
 ->
 	{Status, Headers, iolist_to_binary(Body)}
 ;
-check_response(Other) -> error({bad_response, Other}).
+check_shape(Other) -> error({bad_response, Other}).
+
+%% A header's name must be an HTTP token, and its value must not hold CR,
+%% LF or NUL: a handler that put user input into a header (a redirect
+%% target, a file name) would otherwise let the user add headers, or a
+%% whole response, of their own (response splitting).
+check_headers([]) -> ok;
+check_headers([{Name, Value} | Headers])
+->
+	case header_name(iolist_to_binary(Name)) andalso header_value(iolist_to_binary(Value)) of
+		true -> check_headers(Headers);
+		false -> error({bad_header, Name})
+	end
+;
+check_headers([Other | _]) -> error({bad_header, Other}).
+
+header_name(<<>>) -> false;
+header_name(Name) -> lists:all(fun token_char/1, binary_to_list(Name)).
+
+token_char(Char) when Char =< 32; Char >= 127 -> false;
+token_char(Char) -> not lists:member(Char, "()<>@,;:\\\"/[]?={}").
+
+header_value(Value) -> binary:match(Value, [<<"\r">>, <<"\n">>, <<0>>]) =:= nomatch.
 
 %% "/users/:id/posts" -> [<<"users">>, {param, <<"id">>}, <<"posts">>]; the
 %% same for routes and auth prefixes.

@@ -19,7 +19,7 @@ serve_static(Req = #{method := Method, path := RawPath}, Segments, DocRoot, Fmt,
 	Slash = binary:last(RawPath) =:= $/,
 	case cached_lookup(DocRoot, Segments, Slash, Ttl) of
 		forbidden -> twbs_http:error_page(403, Fmt);
-		redirect -> {301, [{"Location", [RawPath, "/", query_part(maps:get(query_string, Req))]}], <<>>};
+		redirect -> {301, [{"Location", [local(RawPath), "/", query_part(maps:get(query_string, Req))]}], <<>>};
 		{status, Status} -> twbs_http:error_page(Status, Fmt);
 		File -> file_response(File, maps:get(headers, Req), Fmt)
 	end
@@ -90,8 +90,9 @@ remember(Key, Expires, Found)
 %% inside it rather than one level up.
 lookup(DocRoot, Segments, Slash)
 ->
-	case lists:all(fun safe_segment/1, Segments) andalso no_links(DocRoot, Segments) of
+	case lists:all(fun safe_segment/1, Segments) andalso walk(DocRoot, Segments) of
 		false -> forbidden;
+		missing -> {status, 404};
 		true
 		->
 			Path = filename:join([DocRoot | Segments]),
@@ -103,19 +104,52 @@ lookup(DocRoot, Segments, Slash)
 	end
 .
 
+%% "///guide" -> "/guide": a Location that starts with two slashes names
+%% another host (browsers read "//guide/" as https://guide/).
+local(<<"/", Rest/binary>>) -> local(Rest);
+local(Path) -> <<"/", Path/binary>>.
+
 query_part(<<>>) -> "";
 query_part(Query) -> ["?", Query].
 
-%% Every folder and file on the way down from DocRoot must be real: a
-%% symbolic link or a Windows junction could lead anywhere on the disk.
-%% Parts that don't exist are left to serve_file/3 (404).
-no_links(_Dir, []) -> true;
-no_links(Dir, [Seg | Rest])
+%% Every folder and file on the way down from DocRoot must be real (a
+%% symbolic link or a Windows junction could lead anywhere on the disk),
+%% and named exactly as asked. On Windows and macOS the file system
+%% ignores case and Windows also answers to 8.3 short names, so /PRIVATE or
+%% /PRIVAT~1 would reach www/private past an auth prefix for /private, and
+%% /ENV~1 would reach .env past the hidden-file rule: there a name must be
+%% one the folder lists, letter for letter. true, false (a link), or
+%% missing; parts missing on Linux are left to file_entry/1 (404).
+walk(_Dir, []) -> true;
+walk(Dir, [Seg | Rest])
 ->
 	Path = filename:join(Dir, Seg),
-	case file:read_link_info(Path) of
+	case exact_name(Dir, Seg) andalso file:read_link_info(Path) of
+		false -> missing;
 		{ok, #file_info{type = symlink}} -> false;
-		_ -> no_links(Path, Rest)
+		_ -> walk(Path, Rest)
+	end
+.
+
+exact_name(Dir, Seg)
+->
+	case case_insensitive() of
+		false -> true;
+		true
+		->
+			case file:list_dir(Dir) of
+				{ok, Names} -> lists:member(unicode:characters_to_list(Seg), Names);
+				{error, _} -> false
+			end
+	end
+.
+
+case_insensitive()
+->
+	case os:type() of
+		{win32, _} -> true;
+		{unix, darwin} -> true;
+		_ -> false
 	end
 .
 

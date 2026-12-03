@@ -47,12 +47,25 @@ accept(https, LSock)
 
 %% The TLS handshake runs here, in the connection's own process, so a
 %% slow or broken client can't hold up the acceptor.
-start_conn(Conn = {gen_tcp, _Sock}, Key) -> ?MODULE:client_loop(Conn, Key);
+start_conn(Conn = {gen_tcp, _Sock}, Key) -> ready(Conn, Key);
 start_conn({ssl, Sock}, Key)
 ->
 	case ssl:handshake(Sock, ?HANDSHAKE_TIMEOUT) of
-		{ok, TlsSock} -> ?MODULE:client_loop({ssl, TlsSock}, Key);
+		{ok, TlsSock} -> ready({ssl, TlsSock}, Key);
 		{error, _} -> ssl:close(Sock)
+	end
+.
+
+%% A client that stops reading would otherwise keep a write, and the
+%% connection's process and place, forever.
+ready(Conn, Key)
+->
+	case context(Key) of
+		#{limits := #{send_timeout := Timeout}}
+		->
+			_ = sock_setopts(Conn, [{send_timeout, Timeout}, {send_timeout_close, true}]),
+			?MODULE:client_loop(Conn, Key);
+		undefined -> sock_close(Conn)
 	end
 .
 
@@ -122,13 +135,14 @@ serve(Conn, Key, Ctx = #{scheme := Scheme, cors := Cors, limits := Limits})
 		->
 			Started = erlang:monotonic_time(),
 			Peer = peer(Conn),
-			Req = with_request_id(#{
+			Bare = #{
 				scheme => Scheme,
 				method => <<"-">>,
 				path => undefined,
 				headers => Headers,
 				peer => Peer,
-				client => peer_ip(Peer)}),
+				client => peer_ip(Peer)},
+			Req = with_request_id(Bare, maps:get(trusted_proxies, Ctx)),
 			started(Req),
 			Error = twbs_http:error_page(Status, twbs_http:error_format(Headers)),
 			Response = request_id_header(secure(twbs_cors:add_cors(Error, Headers, Cors), Req, Ctx), Req),
@@ -143,7 +157,7 @@ answer(Conn, Key, Req0 = #{method := Method, headers := Headers}, KeepAlive0, Ct
 ->
 	#{scheme := Scheme, cors := Cors, trusted_proxies := Proxies} = Ctx,
 	Started = erlang:monotonic_time(),
-	Req = with_request_id(forwarded(Req0#{scheme => Scheme}, Proxies)),
+	Req = with_request_id(forwarded(Req0#{scheme => Scheme}, Proxies), Proxies),
 	started(Req),
 	Answer = twbs_cors:add_cors(framing(twbs_router:dispatch(Req, Ctx), Req), Headers, Cors),
 	Response = request_id_header(secure(Answer, Req, Ctx), Req),
@@ -255,15 +269,25 @@ log_access(Req = #{scheme := Scheme, method := Method, path := Path}, {Status, _
 	logger:notice(Report, ?ACCESS)
 .
 
-%% The request's id: the client's or proxy's X-Request-Id when it is a sane
-%% one, else a new random one. The answer carries it back.
-with_request_id(Req = #{headers := Headers})
+%% The request's id: a trusted proxy's X-Request-Id when it is a sane one,
+%% else a new random one. The answer carries it back.
+with_request_id(Req = #{headers := Headers, peer := Peer}, Proxies)
 ->
-	Id = case header(<<"x-request-id">>, Headers) of
-		Given when is_binary(Given), byte_size(Given) >= 1, byte_size(Given) =< 128 -> sane_id(Given);
+	Id = case {from_proxy(Peer, Proxies), header(<<"x-request-id">>, Headers)} of
+		{true, Given} when is_binary(Given), byte_size(Given) >= 1, byte_size(Given) =< 128 -> sane_id(Given);
 		_ -> undefined
 	end,
 	Req#{request_id => new_id(Id)}
+.
+
+%% Only a trusted proxy's X-Request-Id is kept: one a client made up could
+%% tie its requests to someone else's in the logs.
+from_proxy(Peer, Proxies)
+->
+	case peer_ip(Peer) of
+		undefined -> false;
+		Ip -> trusted(Ip, Proxies)
+	end
 .
 
 sane_id(Id)
@@ -460,17 +484,24 @@ request(Conn, Method, Uri, Headers, Body)
 
 %% An HTTP/1.1 request needs exactly one Host header, and no request may
 %% have two (RFC 9112, 3.2). An Expect other than 100-continue can't be met
-%% (RFC 9110, 10.1.1).
+%% (RFC 9110, 10.1.1). Content-Length and Transfer-Encoding may each come
+%% only once: a proxy in front that reads the other copy than twbs does
+%% would see a different request boundary, which is how request smuggling
+%% works (RFC 9112, 6.3).
 check_headers(Version, Headers)
 ->
-	Hosts = length([Value || {<<"host">>, Value} <- Headers]),
-	case {Version, Hosts, expect_ok(header(<<"expect">>, Headers))} of
-		{{1, 1}, Count, _} when Count =/= 1 -> {error, 400};
-		{_, Count, _} when Count > 1 -> {error, 400};
-		{_, _, false} -> {error, 417};
+	Hosts = count(<<"host">>, Headers),
+	Framing = max(count(<<"content-length">>, Headers), count(<<"transfer-encoding">>, Headers)),
+	case {Version, Hosts, Framing, expect_ok(header(<<"expect">>, Headers))} of
+		{{1, 1}, Count, _, _} when Count =/= 1 -> {error, 400};
+		{_, Count, _, _} when Count > 1 -> {error, 400};
+		{_, _, Copies, _} when Copies > 1 -> {error, 400};
+		{_, _, _, false} -> {error, 417};
 		_ -> ok
 	end
 .
+
+count(Name, Headers) -> length([Value || {Key, Value} <- Headers, Key =:= Name]).
 
 expect_ok(undefined) -> true;
 expect_ok(Expect) -> twbs_text:lower(twbs_text:trim(Expect)) =:= <<"100-continue">>.
