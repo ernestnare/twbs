@@ -14,7 +14,8 @@
 #     changes) to previous\, replacing what an earlier update left there,
 #   - copies this release's in their place, with the installed cookie,
 #   - starts the service and waits for /healthz. A new twbs or ERTS
-#     version changes the service's name or start program, so then the
+#     version changes the service's name or start program, and erlsrv
+#     keeps its own copy of vm.args, so after any of those changes the
 #     old service is removed and install-service.ps1 installs the new one.
 # To go back: run uninstall-service.ps1, move the folders in previous\
 # back in place of the new ones, and run install-service.ps1.
@@ -68,7 +69,6 @@ try {
     $oldService = "twbs_$($old.Version)"
     $oldErlsrv = Join-Path $Target "erts-$($old.Erts)\bin\erlsrv.exe"
     $ertsChanged = $old.Erts -ne $new.Erts
-    $reinstall = $ertsChanged -or $old.Version -ne $new.Version
     "Updating $Target from twbs $($old.Version) (ERTS $($old.Erts)) to $($new.Version) (ERTS $($new.Erts))"
 
     if (-not (Get-CimInstance Win32_Service | Where-Object { $_.DisplayName -eq $oldService })) {
@@ -79,6 +79,18 @@ try {
     $cookie = $null
     $oldArgs = [IO.File]::ReadAllText((Join-Path $Target "releases\$($old.Version)\vm.args"))
     if ($oldArgs -match '(?m)^-setcookie\s+(\S+)') { $cookie = $Matches[1] }
+    $keepCookie = $cookie -and $cookie -ne 'REPLACE_WITH_A_RANDOM_COOKIE'
+
+    # The new vm.args as it will be installed, with the installed cookie.
+    $nextArgs = [IO.File]::ReadAllText((Join-Path $source "releases\$($new.Version)\vm.args"))
+    if ($keepCookie) { $nextArgs = $nextArgs -replace '(?m)^-setcookie\s+\S+', "-setcookie $cookie" }
+
+    # erlsrv copies the node's name and vm.args into the service when it is
+    # installed, so a changed vm.args needs a new service, as does a new
+    # twbs or ERTS version.
+    $argsChanged = ($oldArgs -replace '\r', '') -ne ($nextArgs -replace '\r', '')
+    if ($argsChanged) { 'vm.args has changed: the service will be installed again' }
+    $reinstall = $ertsChanged -or $old.Version -ne $new.Version -or $argsChanged
 
     & $oldErlsrv stop $oldService
     Wait-Stopped $Target
@@ -106,10 +118,8 @@ try {
     Copy-Item -Force (Join-Path $source '*.ps1') $Target
     "Copied $($newFolders -join ', ') and the scripts from $source"
 
-    $newArgs = Join-Path $Target "releases\$($new.Version)\vm.args"
-    if ($cookie -and $cookie -ne 'REPLACE_WITH_A_RANDOM_COOKIE') {
-        $text = [IO.File]::ReadAllText($newArgs)
-        [IO.File]::WriteAllText($newArgs, ($text -replace '(?m)^-setcookie\s+\S+', "-setcookie $cookie"))
+    if ($keepCookie) {
+        [IO.File]::WriteAllText((Join-Path $Target "releases\$($new.Version)\vm.args"), $nextArgs)
         'Kept the installed cookie'
     }
 
