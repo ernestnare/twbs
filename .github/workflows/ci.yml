@@ -84,3 +84,85 @@ jobs:
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/healthz && break; sleep 1; done
           curl -sf http://127.0.0.1:8080/healthz
           _build/default/rel/twbs/bin/twbs stop
+
+  # The Windows service scripts on a real service, run as administrator as
+  # GitHub's Windows runners are: install-service.ps1, update-service.ps1
+  # to the same version, to a new one and back, then uninstall-service.ps1.
+  # After each, .github/scripts/check-service.ps1 checks the service, its
+  # account, folder rights, cookie, API token and data. Windows PowerShell
+  # 5.1, as that is what the scripts' users run.
+  windows-service:
+    name: Windows service scripts
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    env:
+      TWBS_ROOT: C:\ProgramData\twbs
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '28'
+          rebar3-version: '3'
+
+      # The same project with a made-up higher version, to update to and
+      # back from.
+      - name: Copy the project as version 99.0.0
+        run: |
+          $next = Join-Path $env:RUNNER_TEMP 'next'
+          Copy-Item -Recurse . $next
+          foreach ($file in 'rebar.config', 'src\twbs.app.src') {
+            $path = Join-Path $next $file
+            $text = [IO.File]::ReadAllText($path)
+            $text = $text -replace '\{release, \{twbs, "[^"]+"\}', '{release, {twbs, "99.0.0"}' -replace '\{vsn, "[^"]+"\}', '{vsn, "99.0.0"}'
+            if (-not $text.Contains('"99.0.0"')) { throw "no version to change in $file" }
+            [IO.File]::WriteAllText($path, $text)
+          }
+
+      - name: Build both releases
+        run: |
+          rebar3 as prod release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location (Join-Path $env:RUNNER_TEMP 'next')
+          rebar3 as prod release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content _build\prod\rel\twbs\releases\start_erl.data
+
+      - name: Install
+        run: |
+          Copy-Item -Recurse _build\prod\rel\twbs $env:TWBS_ROOT
+          & (Join-Path $env:TWBS_ROOT 'install-service.ps1')
+          & .github\scripts\check-service.ps1 -Release _build\prod\rel\twbs -Remember
+
+      - name: Update to the same version
+        run: |
+          & _build\prod\rel\twbs\update-service.ps1
+          & .github\scripts\check-service.ps1 -Release _build\prod\rel\twbs
+
+      - name: Update to a new version
+        run: |
+          $next = Join-Path $env:RUNNER_TEMP 'next\_build\prod\rel\twbs'
+          & (Join-Path $next 'update-service.ps1')
+          & .github\scripts\check-service.ps1 -Release $next
+
+      - name: Update back
+        run: |
+          & _build\prod\rel\twbs\update-service.ps1
+          & .github\scripts\check-service.ps1 -Release _build\prod\rel\twbs
+
+      - name: Uninstall
+        run: |
+          & (Join-Path $env:TWBS_ROOT 'uninstall-service.ps1')
+          & .github\scripts\check-service.ps1 -Removed
+
+      - name: Logs
+        if: failure()
+        run: |
+          foreach ($file in 'install.log', 'update.log', 'log\access.log', 'erl_crash.dump') {
+            $path = Join-Path $env:TWBS_ROOT $file
+            if (Test-Path $path) { "=== $file"; Get-Content $path -Tail 200 }
+          }
+          Get-CimInstance Win32_Service | Where-Object { $_.DisplayName -like 'twbs_*' } | Format-List *
