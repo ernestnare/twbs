@@ -85,13 +85,19 @@ jobs:
       - name: Release
         run: rebar3 release
 
+      # bin/twbs daemon and stop wait for the node without a time limit.
       - name: Release starts and answers
         if: runner.os == 'Linux'
+        timeout-minutes: 3
         run: |
           _build/default/rel/twbs/bin/twbs daemon
-          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/healthz && break; sleep 1; done
-          curl -sf http://127.0.0.1:8080/healthz
+          for i in $(seq 1 30); do curl -sf -m 5 http://127.0.0.1:8080/healthz && break; sleep 1; done
+          curl -sf -m 5 http://127.0.0.1:8080/healthz
           _build/default/rel/twbs/bin/twbs stop
+
+      - name: Release logs
+        if: failure() && runner.os == 'Linux'
+        run: tail -n 100 _build/default/rel/twbs/log/* || true
 
   # The Windows service scripts on a real service, run as administrator as
   # GitHub's Windows runners are: install-service.ps1, update-service.ps1

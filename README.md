@@ -98,7 +98,7 @@ wherever the node starts (a Windows service starts in ERTS's `bin`
 folder).
 
 Its `vm.args` comes from `config/vm.args`, which keeps Erlang distribution
-and epmd on loopback. **Replace its cookie before running a release**:
+and epmd on loopback and names the node `twbs@127.0.0.1`. **Replace its cookie before running a release**:
 anyone who has the cookie can run any code on the node, as the account the
 service runs as. The value in the repository is a placeholder. For
 example, in PowerShell, in the deployed copy:

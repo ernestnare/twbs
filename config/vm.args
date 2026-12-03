@@ -1,8 +1,12 @@
 ## VM arguments for the twbs release (rebar3 release); the Windows service
 ## and remote consoles use them too.
 
-## The node's name, for the service and for remote consoles.
--sname twbs
+## The node's name, for the service and for remote consoles. Its host is
+## 127.0.0.1, not this computer's name: distribution listens on loopback
+## only (below), and a name like twbs@myhost makes tools such as erl_call,
+## which bin/twbs daemon uses to wait for the node, look for the node at
+## whatever address myhost resolves to, where nothing answers.
+-name twbs@127.0.0.1
 
 ## Anyone who has the cookie can run any code on this node, as the
 ## account the service runs as. This placeholder is replaced with a
