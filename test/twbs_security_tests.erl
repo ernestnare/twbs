@@ -18,6 +18,9 @@
 %% This module is also the handler routed at /e.
 -export([handle/1]).
 
+%% For short_name/1: runs the command in a process of its own.
+-export([run_command/3]).
+
 -define(PORT, 8099).
 
 %% A careless handler: puts a query parameter into a response header.
@@ -99,10 +102,35 @@ short_names(Dir, Names)
 	end
 .
 
+%% Path's own name when Windows gives it no short name, or doesn't answer
+%% within 10 s: cmd.exe once hung here, and with no time limit of its own
+%% it held the suite until eunit cancelled every test left. The 8.3 checks
+%% are then skipped, and the console says so.
 short_name(Path)
 ->
-	Command = ["cmd /c \"for %I in (\"", filename:nativename(Path), "\") do @echo %~snxI\""],
-	string:trim(os:cmd(lists:flatten(Command)))
+	Command = lists:flatten(["cmd /c \"for %I in (\"", filename:nativename(Path), "\") do @echo %~snxI\""]),
+	Ref = make_ref(),
+	{Pid, Monitor} = spawn_monitor(?MODULE, run_command, [self(), Ref, Command]),
+	receive
+		{Ref, Output}
+		->
+			erlang:demonitor(Monitor, [flush]),
+			string:trim(Output);
+		{'DOWN', Monitor, process, Pid, Reason} -> no_short_name(Path, Reason)
+	after 10000
+		->
+			exit(Pid, kill),
+			erlang:demonitor(Monitor, [flush]),
+			no_short_name(Path, timeout)
+	end
+.
+
+run_command(Parent, Ref, Command) -> Parent ! {Ref, os:cmd(Command)}.
+
+no_short_name(Path, Why)
+->
+	io:format(user, "~nskipping the 8.3 name of ~ts: ~p~n", [Path, Why]),
+	filename:basename(Path)
 .
 
 framing()
