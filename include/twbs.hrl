@@ -58,6 +58,8 @@
 -define(FILES, twbs_files).
 -define(SMALL_FILE, 32768).          % files up to this are kept in the file cache whole
 -define(FILE_CACHE_SIZE, 1024).      % entries at most; when full it starts over
+-define(GZIPS, twbs_gzips).
+-define(GZIP_CACHE, 33554432).       % bytes of gzipped static files kept; when full it starts over
 -define(CERT_CHECK, 30000).          % ms between looks at the certificate files
 -define(STREAM_BYTES, twbs_stream_bytes).
 -define(UPLOAD_SWEEP, 3600000).      % ms between looks for forgotten upload files

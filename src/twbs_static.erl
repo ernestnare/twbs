@@ -221,15 +221,56 @@ file_response(Found = {file, File, Size, MTime, _Contents}, Headers, Fmt)
 .
 
 %% Read whole and compressed: only text files up to ?GZIP_MAX get here.
-gzip_response({file, _File, _Size, _MTime, Data}, Type, Cache, _Fmt) when is_binary(Data)
+%% Compressing a megabyte takes up to a tenth of a second, which a client
+%% could ask for over and over, so each version of a file (its size and
+%% modification time) is compressed once and kept.
+gzip_response(Found = {file, File, Size, MTime, _Contents}, Type, Cache, Fmt)
 ->
-	{200, [{"Content-Type", Type}, {"Content-Encoding", "gzip"} | Cache], zlib:gzip(Data)}
-;
-gzip_response({file, File, _Size, _MTime, none}, Type, Cache, Fmt)
+	Key = {File, Size, MTime},
+	case catch ets:lookup(?GZIPS, Key) of
+		[{_, Gzipped}] -> gzipped(Type, Cache, Gzipped);
+		_
+		->
+			case file_data(Found) of
+				{ok, Data}
+				->
+					Gzipped = zlib:gzip(Data),
+					keep_gzipped(Key, byte_size(Data) =:= Size, Gzipped),
+					gzipped(Type, Cache, Gzipped);
+				error -> twbs_http:error_page(500, Fmt)
+			end
+	end
+.
+
+gzipped(Type, Cache, Gzipped) -> {200, [{"Content-Type", Type}, {"Content-Encoding", "gzip"} | Cache], Gzipped}.
+
+file_data({file, _File, _Size, _MTime, Data}) when is_binary(Data) -> {ok, Data};
+file_data({file, File, _Size, _MTime, none})
 ->
 	case file:read_file(File) of
-		{ok, Data} -> {200, [{"Content-Type", Type}, {"Content-Encoding", "gzip"} | Cache], zlib:gzip(Data)};
-		{error, _} -> twbs_http:error_page(500, Fmt)
+		{ok, Data} -> {ok, Data};
+		{error, _} -> error
+	end
+.
+
+%% Kept only when the file still has the size it was looked up with, so a
+%% file caught while being written isn't remembered under the old key. A
+%% full cache starts over, like the lookups'.
+keep_gzipped(_Key, false, _Gzipped) -> ok;
+keep_gzipped(Key, true, Gzipped)
+->
+	Bytes = byte_size(Gzipped),
+	case catch ets:update_counter(?GZIPS, bytes, Bytes, {bytes, 0}) of
+		Total when is_integer(Total), Total > ?GZIP_CACHE
+		->
+			_ = (catch ets:delete_all_objects(?GZIPS)),
+			_ = (catch ets:insert(?GZIPS, [{bytes, Bytes}, {Key, Gzipped}])),
+			ok;
+		Total when is_integer(Total)
+		->
+			_ = (catch ets:insert(?GZIPS, {Key, Gzipped})),
+			ok;
+		_ -> ok
 	end
 .
 

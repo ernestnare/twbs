@@ -454,7 +454,7 @@ go in `config/sys.config`.
 | `secret` | none | at least 32 bytes, or `{env, "VAR"}`; signs sessions and CSRF tokens |
 | `session` | `false` | `#{cookie, max_age, secure, same_site, path}` |
 | `csrf` | `false` | CSRF tokens for cookie-based pages |
-| `file_cache` | `1000` | ms a static file's lookup (and a small file's contents) is trusted before the disk is checked again; `0` checks every time |
+| `file_cache` | `1000` | ms a static file's lookup (and a small file's contents) is trusted before the disk is checked again; `0` checks every time. Text files of 1 KB to 1 MB are gzipped once per version and kept, up to 32 MB in all |
 | `cache_control` | `[]` | `[{"/assets/", 31536000}, {"*.woff2", "public, max-age=60"}]` for static files; others get `no-cache` |
 | `log_format` | `text` | `json` for one JSON object per log line |
 | `health` | `true` | `/healthz` |

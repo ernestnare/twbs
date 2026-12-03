@@ -265,7 +265,8 @@
 %% no-cache, so browsers revalidate and get a short 304 when nothing
 %% changed. A single "Range: bytes=..." gets 206 (or 416 when it is past
 %% the end). Text files between 1 KB and 1 MB are gzipped for clients
-%% that accept it.
+%% that accept it, once for each version of a file: up to 32 MB of
+%% gzipped files are kept in memory.
 %%
 %% Health, metrics and certificates
 %% --------------------------------
@@ -1068,6 +1069,9 @@ init({Given, Opts = #{docroot := DocRoot, limits := #{drain_timeout := Drain}}})
 					%% Static file lookups, for file_cache.
 					Concurrent = [{read_concurrency, true}, {write_concurrency, true}],
 					?FILES = ets:new(?FILES, [named_table, public, set | Concurrent]),
+					%% Gzipped static files, apart from the lookups so that a
+					%% flood of 404s filling that cache can't throw these away.
+					?GZIPS = ets:new(?GZIPS, [named_table, public, set | Concurrent]),
 					self() ! sweep,
 					self() ! sweep_uploads,
 					twbs_metrics:init(),
@@ -1146,6 +1150,7 @@ apply_options(Changes, Old, New, S = #state{listeners = Listeners})
 	end,
 	twbs_session:configure(maps:get(secret, New), maps:get(session, New)),
 	true = ets:delete_all_objects(?FILES),
+	true = ets:delete_all_objects(?GZIPS),
 	_ = [persistent_term:put(Key, context(Scheme, New)) || {Scheme, _Port, _LSock, _Acceptors, Key} <- Listeners],
 	warn_open_auth(New),
 	logger:notice("twbs reconfigured: ~p", [lists:sort(maps:keys(Changes))], ?LOG),
@@ -1520,6 +1525,7 @@ shutdown(Listeners, Drain)
 	ets:delete(?ROUTES),
 	ets:delete(?RATES),
 	ets:delete(?FILES),
+	ets:delete(?GZIPS),
 	_ = [persistent_term:erase(Key) || {_Scheme, _Port, _LSock, _Acceptors, Key} <- Listeners],
 	twbs_session:forget(),
 	logger:notice("twbs stopped", [], ?LOG),

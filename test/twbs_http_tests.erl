@@ -50,6 +50,7 @@ tests(Ctx)
 		{"Last-Modified and If-Modified-Since", ?_test(last_modified())},
 		{"byte ranges", ?_test(ranges())},
 		{"gzip for text files", ?_test(gzip(Ctx))},
+		{"gzipped files kept per version", ?_test(gzip_kept(Ctx))},
 		{"big file streamed intact, HEAD length", ?_test(big_file(Ctx))},
 		{"path traversal refused", ?_test(traversal())},
 		{"POST to a static file", ?_test(static_post())},
@@ -126,6 +127,29 @@ gzip(#{www := Www})
 	?assert(byte_size(Body) < byte_size(Original)),
 	{200, Plain, _} = req("GET", "/page.txt", [{"Accept-Encoding", "gzip;q=0"}]),
 	?assertEqual(undefined, header("content-encoding", Plain))
+.
+
+%% A text file too big for the file cache is compressed once and the result
+%% kept, until the file changes.
+gzip_kept(#{www := Www})
+->
+	Old = binary:copy(<<"var a = 1;\n">>, 10000),
+	twbs_test_lib:write_file(Www, "app.js", Old),
+	{200, _, First} = req("GET", "/app.js", [{"Accept-Encoding", "gzip"}]),
+	?assertEqual(Old, zlib:gunzip(First)),
+	?assertEqual([First], kept_gzips("app.js")),
+	?assertMatch({200, _, First}, req("GET", "/app.js", [{"Accept-Encoding", "gzip"}])),
+	New = binary:copy(<<"var b = 22;\n">>, 10000),
+	twbs_test_lib:write_file(Www, "app.js", New),
+	timer:sleep(1100),
+	{200, _, Second} = req("GET", "/app.js", [{"Accept-Encoding", "gzip"}]),
+	?assertEqual(New, zlib:gunzip(Second)),
+	?assert(lists:member(Second, kept_gzips("app.js")))
+.
+
+kept_gzips(Name)
+->
+	[Gzipped || {{File, _, _}, Gzipped} <- ets:tab2list(twbs_gzips), string:equal(filename:basename(File), Name)]
 .
 
 big_file(#{www := Www})
