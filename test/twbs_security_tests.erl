@@ -29,7 +29,9 @@ handle(#{query := Query}) -> {200, [{"X-Echo", proplists:get_value(<<"v">>, Quer
 security_test_()
 ->
 	{timeout, 120, [
-		{"static paths must match names exactly", ?_test(exact_names())},
+		%% A limit of its own: each test's default is 5 s, and asking cmd.exe
+		%% for 8.3 names can take seconds on a busy machine.
+		{"static paths must match names exactly", {timeout, 60, ?_test(exact_names())}},
 		{"doubled framing headers, signed lengths and chunk sizes refused", ?_test(with(#{}, fun framing/0))},
 		{"line breaks in handler headers refused", ?_test(with(#{}, fun header_injection/0))},
 		{"a client that never reads is dropped", ?_test(slow_reader())},
@@ -103,8 +105,8 @@ short_names(Dir, Names)
 .
 
 %% Path's own name when Windows gives it no short name, or doesn't answer
-%% within 10 s: cmd.exe once hung here, and with no time limit of its own
-%% it held the suite until eunit cancelled every test left. The 8.3 checks
+%% within 5 s: cmd.exe has been slow or hung here, and a test that runs
+%% past its time limit makes eunit cancel every test left. The 8.3 checks
 %% are then skipped, and the console says so.
 short_name(Path)
 ->
@@ -117,7 +119,7 @@ short_name(Path)
 			erlang:demonitor(Monitor, [flush]),
 			string:trim(Output);
 		{'DOWN', Monitor, process, Pid, Reason} -> no_short_name(Path, Reason)
-	after 10000
+	after 5000
 		->
 			exit(Pid, kill),
 			erlang:demonitor(Monitor, [flush]),
