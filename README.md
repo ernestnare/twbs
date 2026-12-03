@@ -133,7 +133,24 @@ Then it:
 - starts it and waits for `/healthz`.
 
 It writes what it did to `install.log`. `uninstall-service.ps1` stops
-and removes the service. To add or revoke an API token, edit
+and removes the service.
+
+To update the service, build the new release and run *its*
+`update-service.ps1`, as administrator, from the project folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File _build\prod\rel\twbs\update-service.ps1
+```
+
+It updates `C:\ProgramData\twbs` (another installed copy is given with
+`-Target <folder>`). It stops the service, moves the installed `bin\`,
+`lib\` and `releases\` to `previous\`, copies the new ones in, keeps the
+installed cookie, `data\` and `log\`, and starts the service again. A new
+twbs or ERTS version changes the service's name or start program, so then
+it removes the old service and runs `install-service.ps1`. It writes what
+it did to `update.log`. To go back, run `uninstall-service.ps1`, move the
+folders in `previous\` back in place of the new ones, and run
+`install-service.ps1`. To add or revoke an API token, edit
 `data\api_tokens` as administrator, then restart the service.
 
 The app's metadata lives in `src/twbs.app.src`. Both builds turn it into
