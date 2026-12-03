@@ -93,8 +93,25 @@ To deploy, build a release:
   `bin\twbs.cmd console` runs it in a werl window.
 
 The release's `sys.config` comes from `config/sys.config`. Relative paths
-in it (`log/`, `data/`) are taken from the folder the node starts in, so
-give absolute ones for a service.
+in it (`log/`, `data/`) are taken from the folder the node starts in: for
+the Windows service, the release folder.
+
+Its `vm.args` comes from `config/vm.args`, which keeps Erlang distribution
+and epmd on loopback. **Replace its cookie before running a release**:
+anyone who has the cookie can run any code on the node, as the account the
+service runs as. The value in the repository is a placeholder. For
+example, in PowerShell, in the deployed copy:
+
+```powershell
+$bytes = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$cookie = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+(Get-Content releases\0.4.0\vm.args) -replace 'REPLACE_WITH_A_RANDOM_COOKIE', $cookie | Set-Content releases\0.4.0\vm.args
+```
+
+To run it as a Windows service, copy `_build/prod/rel/twbs` somewhere
+stable (a `rebar3` clean wipes `_build`), replace the cookie, then, as
+administrator, run `bin\twbs.cmd install` and `bin\twbs.cmd start`. The
+service is named `twbs_0.4.0` and runs as LocalSystem.
 
 The app's metadata lives in `src/twbs.app.src`. Both builds turn it into
 `ebin/twbs.app`: rebar3 under `_build`, and `twbs_dev:build()` in the

@@ -1,0 +1,19 @@
+## VM arguments for the twbs release (rebar3 release); the Windows service
+## and remote consoles use them too.
+
+## The node's name, for the service and for remote consoles.
+-sname twbs
+
+## Anyone who has the cookie can run any code on this node, as the
+## account the service runs as. This placeholder is replaced with a
+## random cookie when the release is deployed (see the README); never run
+## a release with it.
+-setcookie REPLACE_WITH_A_RANDOM_COOKIE
+
+## Erlang distribution and epmd listen on loopback only, never on the
+## network.
+-kernel inet_dist_use_interface {127,0,0,1}
+-env ERL_EPMD_ADDRESS 127.0.0.1
+
+## Multi-time warp with time correction, the preferred setting.
++C multi_time_warp
