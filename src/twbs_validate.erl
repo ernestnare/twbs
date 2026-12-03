@@ -49,7 +49,9 @@
 
 -export([request/2, response/3, schema/3]).
 
--define(UUID, <<"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$">>).
+-define(MAX_DIGITS, 1000).           % in an integer of a JSON body, sign included
+-define(MAX_DIGITS_TEXT, "1000").
+-define(UUID,<<"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$">>).
 
 %% ---------------------------------------------------------------------
 %% Requests
@@ -347,6 +349,9 @@ parse(<<"boolean">>, <<"false">>) -> {ok, false};
 parse(<<"string">>, Text) -> {ok, Text};
 parse(_Type, _Text) -> error.
 
+%% Too long to be worth the CPU (see decode_json/1): it stays text, which
+%% the schema then reports.
+parse_integer(Text) when byte_size(Text) > ?MAX_DIGITS -> error;
 parse_integer(Text)
 ->
 	try binary_to_integer(Text) of
@@ -459,17 +464,34 @@ part_value(#{body := Body}) -> Body.
 
 check_json(Body, Schema, Doc)
 ->
-	try json:decode(Body) of
-		Json
+	case decode_json(Body) of
+		{ok, Json}
 		->
 			case schema(Schema, Json, Doc) of
 				[] -> {ok, #{json => Json}};
 				Problems -> {error, 422, [detail(#{in => body}, Problem) || Problem <- Problems]}
-			end
-	catch
-		error:_ -> {error, 400, [#{in => body, message => <<"is not valid JSON">>}]}
+			end;
+		{error, Message} -> {error, 400, [#{in => body, message => Message}]}
 	end
 .
+
+%% json:decode/1, but refusing integers of more than ?MAX_DIGITS digits:
+%% making an integer of a million digits takes a second of CPU, which a
+%% client could ask for over and over. A float that long is refused as
+%% quickly as any other bad number.
+decode_json(Body)
+->
+	try json:decode(Body, ok, #{integer => fun json_integer/1}) of
+		{Json, ok, <<>>} -> {ok, Json};
+		{_Json, ok, _Rest} -> {error, <<"is not valid JSON">>}
+	catch
+		error:number_too_long -> {error, <<"has a number longer than ", ?MAX_DIGITS_TEXT, " digits">>};
+		error:_ -> {error, <<"is not valid JSON">>}
+	end
+.
+
+json_integer(Digits) when byte_size(Digits) > ?MAX_DIGITS -> error(number_too_long);
+json_integer(Digits) -> binary_to_integer(Digits).
 
 %% "Application/JSON; charset=utf-8" -> <<"application/json">>
 media_type(Headers)

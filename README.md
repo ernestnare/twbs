@@ -392,8 +392,16 @@ or 422 when they don't fit. That covers JSON bodies and
 `multipart/form-data`: the form's fields are checked as an object, with
 text turned into the type each property wants (`"3"` becomes `3` for an
 integer), and a file counting as its filename. With `validate_responses`,
-answers that don't match are logged. The details are in
+answers that don't match are logged. Integers in a JSON body, a form
+or a query string may have at most 1000 digits; a longer one gets 400
+before any CPU is spent on it. The details are in
 `src/twbs_validate.erl`.
+
+`/openapi.json` and `/docs` follow `auth` like any other path, so an
+`auth` prefix of `"/"` hides the API description from anyone without a
+token. Swagger UI fetches `/openapi.json` without one, so in that case
+`/docs` shows an error in a browser; use `openapi => false` if you don't
+want either page. `/healthz` stays open.
 
 ## HTTPS
 

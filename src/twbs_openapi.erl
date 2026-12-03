@@ -14,7 +14,8 @@
 %% ---------------------------------------------------------------------
 
 %% These come before routes, so a handler routed at one of them is never
-%% reached while it is on.
+%% reached while it is on. /healthz comes before the rate limit and auth;
+%% the others come after auth, so an auth prefix covers them too.
 builtin([<<"healthz">>], #{health := true}) -> {ok, health};
 builtin([<<"metrics">>], #{metrics := true}) -> {ok, metrics};
 builtin([<<"openapi.json">>], #{openapi := Info}) when Info =/= false -> {ok, spec};

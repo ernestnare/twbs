@@ -6,7 +6,8 @@
 %% headers or signed lengths, response splitting through handler headers,
 %% clients that never read, redirects to other hosts, upload folders others
 %% control, CSRF cookies others can plant or a compressed page can leak,
-%% WebSockets opened from other sites, and request ids made up by clients.
+%% WebSockets opened from other sites, request ids made up by clients, and
+%% the API description served past auth.
 %% (Forged schemes behind proxies, forged access log lines and CSRF with
 %% Basic auth are tested with their features.)
 
@@ -32,7 +33,21 @@ security_test_()
 		{"folder redirects stay on this host", ?_test(redirect())},
 		{"upload folder must be private", ?_test(upload_folder())},
 		{"CSRF cookie is __Host- over HTTPS", ?_test(host_cookies())},
-		{"WebSockets only from the same host by default", ?_test(with(#{}, fun websocket_origin/0))}]}
+		{"WebSockets only from the same host by default", ?_test(with(#{}, fun websocket_origin/0))},
+		{"auth covers /openapi.json and /docs", ?_test(with(#{auth => [{"/", ["token"]}]}, fun builtin_auth/0))}]}
+.
+
+%% They used to be answered before auth, so an auth prefix couldn't keep
+%% the API's description private. /healthz stays open: load balancers
+%% check it without a token.
+builtin_auth()
+->
+	Token = {"Authorization", "Bearer token"},
+	?assertMatch({401, _, _}, req("GET", "/openapi.json")),
+	?assertMatch({401, _, _}, req("GET", "/docs")),
+	?assertMatch({200, _, _}, req("GET", "/openapi.json", [Token])),
+	?assertMatch({200, _, _}, req("GET", "/docs", [Token])),
+	?assertMatch({200, _, <<"ok\n">>}, req("GET", "/healthz"))
 .
 
 with(Opts, Test)

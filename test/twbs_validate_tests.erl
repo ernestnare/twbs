@@ -154,8 +154,21 @@ bad_body()
 		<<"/point/2">>, <<"/size">>, <<"/tags">>, <<"/tags">>, <<"/tags/2">>, <<"/extra">>],
 	?assertEqual(lists:sort(Expected), Fields),
 	?assertMatch({400, _, _}, req("POST", "/t/items", [?JSON], <<"{\"name\":">>)),
-	?assertMatch({422, _, _}, req("POST", "/t/items", [?JSON], <<"[1,2]">>))
+	?assertMatch({400, _, _}, req("POST", "/t/items", [?JSON], <<"{\"name\":\"ab\"} x">>)),
+	?assertMatch({422, _, _}, req("POST", "/t/items", [?JSON], <<"[1,2]">>)),
+	%% Making an integer of a million digits takes a second of CPU: more
+	%% than 1000 are refused before that.
+	{400, _, TooLong} = req("POST", "/t/items", [?JSON], long_size(1001)),
+	#{<<"details">> := [#{<<"message">> := Message}]} = json:decode(TooLong),
+	?assertEqual(<<"has a number longer than 1000 digits">>, Message),
+	{Status, _, _} = req("POST", "/t/items", [?JSON], long_size(1000)),
+	?assertNotEqual(400, Status),
+	Huge = long_size(900000),
+	{Micros, {400, _, _}} = timer:tc(fun twbs_test_lib:req/4, ["POST", "/t/items", [?JSON], Huge]),
+	?assert(Micros < 500000)
 .
+
+long_size(Digits) -> iolist_to_binary(["{\"name\":\"ab\",\"size\":", binary:copy(<<"9">>, Digits), "}"]).
 
 content_type()
 ->

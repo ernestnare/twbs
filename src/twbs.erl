@@ -214,6 +214,11 @@
 %%                       that exports openapi/0
 %%   GET /docs           Swagger UI for it (loaded from cdn.jsdelivr.net)
 %%
+%% Both follow auth prefixes like any other path; Swagger UI can't send a
+%% token for /openapi.json, so under auth /docs only works outside a
+%% browser. Integers in JSON bodies, forms and query strings may have at
+%% most 1000 digits; longer ones get 400.
+%%
 %% openapi/0 returns #{paths => #{<<"/">> => ..., <<"/{id}">> => ...},
 %% components => #{schemas => #{...}}}, with paths relative to wherever
 %% the module is routed: twbs adds the route prefix, so moving a handler to

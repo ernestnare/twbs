@@ -76,27 +76,27 @@ ends_with(Name, Suffix)
 .
 
 %% In order: /healthz (never rate limited), the rate limit, CORS preflight,
-%% /openapi.json and /docs, the middleware, auth, then /metrics, routes and
-%% static files.
+%% the middleware, auth, then /metrics, /openapi.json and /docs, routes and
+%% static files. The built-in pages come after auth, so an auth prefix
+%% covers them as it would a route.
 dispatch_path(Req = #{method := Method}, Segments, Ctx = #{rate_limit := Rate}, Fmt)
 ->
 	case twbs_openapi:builtin(Segments, Ctx) of
 		{ok, health} -> twbs_openapi:serve_builtin(Method, health, Ctx, Fmt);
-		Builtin
+		_
 		->
 			case twbs_limits:rate_check(maps:get(client, Req, undefined), Rate) of
-				ok -> dispatch_allowed(Req, Builtin, Ctx, Fmt);
+				ok -> dispatch_allowed(Req, Ctx, Fmt);
 				{limited, Wait} -> twbs_limits:too_many_requests(maps:get(client, Req, undefined), Wait, Fmt)
 			end
 	end
 .
 
-dispatch_allowed(Req = #{method := Method, headers := Headers}, Builtin, Ctx = #{cors := Cors}, Fmt)
+dispatch_allowed(Req = #{headers := Headers}, Ctx = #{cors := Cors}, Fmt)
 ->
-	case {twbs_cors:is_preflight(Req, Cors), Builtin} of
-		{true, _} -> twbs_cors:preflight_response(Headers, Cors);
-		{false, {ok, Page}} when Page =:= spec; Page =:= docs -> twbs_openapi:serve_builtin(Method, Page, Ctx, Fmt);
-		{false, _} -> through(Req, maps:get(middleware, Ctx), Ctx, Fmt)
+	case twbs_cors:is_preflight(Req, Cors) of
+		true -> twbs_cors:preflight_response(Headers, Cors);
+		false -> through(Req, maps:get(middleware, Ctx), Ctx, Fmt)
 	end
 .
 
@@ -166,14 +166,14 @@ response_hook(Module, Req, Response, Opts, Fmt)
 .
 
 %% After the middleware, which may have changed the path: auth for the
-%% path as it is now, then /metrics, routes and static files.
+%% path as it is now, then the built-in pages, routes and static files.
 routed(Req = #{path := Path, method := Method}, Ctx, Fmt)
 ->
 	case decode_path(Path) of
 		{ok, Segments}
 		->
 			case {twbs_auth:check_auth(Req, Segments, Ctx, Fmt), twbs_openapi:builtin(Segments, Ctx)} of
-				{ok, {ok, metrics}} -> twbs_openapi:serve_builtin(Method, metrics, Ctx, Fmt);
+				{ok, {ok, Page}} -> twbs_openapi:serve_builtin(Method, Page, Ctx, Fmt);
 				{ok, _} -> route_or_static(Req, Segments, Ctx, Fmt);
 				{Refused, _} -> Refused
 			end;
