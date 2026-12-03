@@ -28,6 +28,10 @@ jobs:
         uses: erlef/setup-beam@v1
         with:
           otp-version: ${{ matrix.otp }}
+          # Off: they make an annotation of every line of EUnit output that looks
+          # like an error, and GitHub keeps only 10 per step; twbs_ci_report
+          # makes better ones.
+          disable_problem_matchers: true
 
       - name: Dialyzer PLT cache
         uses: actions/cache@v4
@@ -67,6 +71,10 @@ jobs:
         with:
           otp-version: '28'
           rebar3-version: '3'
+          # Off: they make an annotation of every line of EUnit output that looks
+          # like an error, and GitHub keeps only 10 per step; twbs_ci_report
+          # makes better ones.
+          disable_problem_matchers: true
 
       - name: Compile
         run: rebar3 compile

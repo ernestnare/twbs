@@ -50,11 +50,12 @@ write_app_file()
 %% Runs the suites, then removes the twbs_test_* folders they made in the
 %% temp folder. The suites are named one by one rather than as {dir, "test"}:
 %% for a folder, EUnit purges and reloads every module in it, this one too,
-%% and purging kills a check/0 still running in the previous copy.
+%% and purging kills a check/0 still running in the previous copy. On
+%% GitHub Actions, twbs_ci_report also annotates the run with the failures.
 test()
 ->
 	Suites = [list_to_atom(filename:basename(File, ".beam")) || File <- filelib:wildcard("test/*_tests.beam")],
-	Result = eunit:test(Suites, [verbose]),
+	Result = eunit:test(Suites, [verbose, {report, {twbs_ci_report, []}}]),
 	Base = os:getenv("TEMP", os:getenv("TMPDIR", "/tmp")),
 	_ = [remove_tmp(Dir) || Dir <- filelib:wildcard(filename:join(Base, "twbs_test_*"))],
 	case Result of
