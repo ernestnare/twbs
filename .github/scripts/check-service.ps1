@@ -89,6 +89,20 @@ else {
     $cookie = if ($vmargs -match '(?m)^-setcookie\s+(\S+)') { $Matches[1] } else { '' }
     Check ($cookie -match '^[0-9a-f]{64}$') 'the cookie is a random one, not the placeholder'
 
+    # The same for erlsrv's registry key, which has a copy of vm.args; all
+    # application packages (S-1-15-2-1) are kept out too.
+    $key = Get-ChildItem 'HKLM:\SOFTWARE\Ericsson\Erlang\ErlSrv' |
+        ForEach-Object { Join-Path $_.PSPath "twbs_$version" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($key) {
+        $keySids = (Get-Acl $key).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+            ForEach-Object { $_.IdentityReference.Value }
+        $keyOthers = @($keySids | Where-Object { $_ -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0', 'S-1-15-2-1' -or $_ -like 'S-1-15-3-*' })
+        Check ($keyOthers.Count -eq 0) "other users have no access to the service's registry key (found: $($keyOthers -join ', '))"
+        $copy = [string](Get-ItemProperty $key).Args
+        Check ($cookie -and $copy.Contains("-setcookie $cookie")) "the service's registry key has the cookie in vm.args"
+    }
+    else { Fail "erlsrv's registry key for twbs_$version is missing" }
+
     $token = Get-Content (Join-Path $Root 'data\api_tokens') | ForEach-Object { $_.Trim() } |
         Where-Object { $_ -and -not $_.StartsWith('#') } | Select-Object -First 1
     Check ($token) 'data\api_tokens holds a token'

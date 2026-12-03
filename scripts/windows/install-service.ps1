@@ -17,6 +17,8 @@
 #   - stops an Erlang node (werl or erl) holding port 8080,
 #   - installs the service, set to start with Windows, run as
 #     LocalService, and restart the node if it dies,
+#   - gives erlsrv's registry key for the service, which holds a copy of
+#     vm.args, the folder's rights,
 #   - starts it and waits for /healthz.
 # What it does goes to install.log next to it.
 
@@ -85,6 +87,23 @@ try {
     $change = @{StartMode = 'Automatic'; StartName = $account; StartPassword = ''}
     $result = Invoke-CimMethod -InputObject $installed -MethodName Change -Arguments $change
     if ($result.ReturnValue -ne 0) { throw "Couldn't set the service to run as $account (error $($result.ReturnValue))" }
+
+    # erlsrv keeps its own copy of vm.args, cookie included, in a registry
+    # key that every user can read until it gets the folder's rights.
+    # LocalService reads it when the service starts.
+    $key = Get-ChildItem 'HKLM:\SOFTWARE\Ericsson\Erlang\ErlSrv' |
+        ForEach-Object { Join-Path $_.PSPath $service } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $key) { throw "erlsrv's registry key for $service isn't under HKLM:\SOFTWARE\Ericsson\Erlang\ErlSrv" }
+    $rights = Get-Acl $key
+    $rights.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @($rights.Access)) { [void]$rights.RemoveAccessRuleSpecific($rule) }
+    foreach ($grant in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-19', 'ReadKey'))) {
+        $sid = New-Object Security.Principal.SecurityIdentifier $grant[0]
+        $rights.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule $sid, $grant[1], 'ContainerInherit', 'None', 'Allow'))
+    }
+    Set-Acl $key $rights
+    "Registry key locked down: administrators and SYSTEM full, LocalService read"
+
     & $twbs start
 
     $answered = $false

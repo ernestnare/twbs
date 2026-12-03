@@ -130,6 +130,10 @@ Then it:
   in the file);
 - installs the service `twbs_0.4.0`, set to start with Windows, run as
   `NT AUTHORITY\LocalService` and restart the node if it dies;
+- gives the service's registry key
+  (`HKLM\SOFTWARE\Ericsson\Erlang\ErlSrv\1.1\twbs_0.4.0`) the same rights,
+  with LocalService read only: erlsrv keeps a copy of `vm.args` there,
+  cookie included, and by default every user can read it;
 - starts it and waits for `/healthz`.
 
 It writes what it did to `install.log`. `uninstall-service.ps1` stops
@@ -146,7 +150,8 @@ It updates `C:\ProgramData\twbs` (another installed copy is given with
 `-Target <folder>`). It stops the service, moves the installed `bin\`,
 `lib\` and `releases\` to `previous\`, copies the new ones in, keeps the
 installed cookie, `data\` and `log\`, and starts the service again. A new
-twbs or ERTS version changes the service's name or start program, so then
+twbs or ERTS version changes the service's name or start program, and a
+changed `vm.args` needs a new copy in the registry, so after any of those
 it removes the old service and runs `install-service.ps1`. It writes what
 it did to `update.log`. To go back, run `uninstall-service.ps1`, move the
 folders in `previous\` back in place of the new ones, and run
