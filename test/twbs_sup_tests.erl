@@ -125,3 +125,27 @@ anchor_paths_test()
 	?assertEqual(8080, maps:get(port, Anchored)),
 	?assertEqual(#{access_log => false}, twbs_app:anchor_paths(#{access_log => false}, Root))
 .
+
+%% Token files too, in auth and in a virtual host's auth, with the
+%% virtual host's docroot.
+anchor_token_files_test()
+->
+	Absolute = filename:absname("other_tokens"),
+	Env = #{
+		auth => [
+			{"/api", [{env, "TWBS_API_TOKENS"}, {file, "data/api_tokens"}, "inline"]},
+			{"/admin", {file, Absolute}},
+			{"/old", {env, "ADMIN_TOKENS"}}],
+		hosts => #{"api.example.com" => #{docroot => "sites/api", auth => [{"/", {file, "data/host_tokens"}}]}}},
+	Root = filename:absname("release"),
+	Anchored = twbs_app:anchor_paths(Env, Root),
+	Auth = [
+		{"/api", [{env, "TWBS_API_TOKENS"}, {file, filename:join(Root, "data/api_tokens")}, "inline"]},
+		{"/admin", {file, Absolute}},
+		{"/old", {env, "ADMIN_TOKENS"}}],
+	?assertEqual(Auth, maps:get(auth, Anchored)),
+	Host = #{
+		docroot => filename:join(Root, "sites/api"),
+		auth => [{"/", {file, filename:join(Root, "data/host_tokens")}}]},
+	?assertEqual(#{"api.example.com" => Host}, maps:get(hosts, Anchored))
+.

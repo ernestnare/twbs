@@ -7,8 +7,9 @@
 %% <project>/data/users.dets.
 %%
 %% /api needs a bearer token. The tokens come from the TWBS_API_TOKENS
-%% environment variable (comma-separated); without it, every /api request
-%% gets 401.
+%% environment variable (comma-separated) and from data/api_tokens (one
+%% per line; in a release, data/ is the release's); without either, every
+%% /api request gets 401.
 
 {application, twbs,
  [{description, "twbs: a small HTTP/HTTPS server with static files and handler modules"},
@@ -24,7 +25,7 @@
          {ip, loopback},
          {redirect, false},
          {routes, [{"/api/users", users_api}, {"/demo", twbs_demo}]},
-         {auth, [{"/api", {env, "TWBS_API_TOKENS"}}]},
+         {auth, [{"/api", [{env, "TWBS_API_TOKENS"}, {file, "data/api_tokens"}]}]},
          {access_log, "log/access.log"}]},
   {links, [{"GitHub", "https://github.com/ernestnare/twbs"}]}
  ]}.

@@ -125,12 +125,16 @@ Then it:
 - locks the folder down: administrators and SYSTEM have full control;
   LocalService may read it and write only to `data\` and `log\`; other
   users get nothing, since `vm.args` holds the cookie;
+- creates `data\api_tokens` with one random token for `/api`, unless the
+  file exists (it doesn't print the token: an administrator can read it
+  in the file);
 - installs the service `twbs_0.4.0`, set to start with Windows, run as
   `NT AUTHORITY\LocalService` and restart the node if it dies;
 - starts it and waits for `/healthz`.
 
 It writes what it did to `install.log`. `uninstall-service.ps1` stops
-and removes the service.
+and removes the service. To add or revoke an API token, edit
+`data\api_tokens` as administrator, then restart the service.
 
 The app's metadata lives in `src/twbs.app.src`. Both builds turn it into
 `ebin/twbs.app`: rebar3 under `_build`, and `twbs_dev:build()` in the
@@ -154,9 +158,13 @@ Then:
 curl.exe -H "Authorization: Bearer pick-a-long-random-token" http://localhost:8080/api/users
 ```
 
-Everything under `/api` needs that token. Without `TWBS_API_TOKENS`, every
-`/api` request gets 401. Run it from the project folder, as relative paths
-(certificates, `log`, `data`) are taken from there.
+Everything under `/api` needs a token. They come from `TWBS_API_TOKENS`
+(comma-separated) and from `data/api_tokens` (one per line; blank lines
+and lines starting with `#` are skipped). Without either, every `/api`
+request gets 401. The file is read at start and again by
+`twbs_app:reload()`, so tokens can change without a restart. Run it from
+the project folder, as relative paths (certificates, `log`, `data`) are
+taken from there.
 
 ## Handlers
 
@@ -388,7 +396,7 @@ go in `config/sys.config`.
 | `https` | none | `#{port, certfile, keyfile, cacertfile, password}` |
 | `redirect` | `false` | send HTTP to HTTPS |
 | `routes` | `[]` | `[{"/path", Module}]` |
-| `auth` | `[]` | `[{"/api", ["token"]}]` or `[{"/api", {env, "VAR"}}]` |
+| `auth` | `[]` | `[{"/api", ["token"]}]`, `[{"/api", {env, "VAR"}}]` (comma-separated), `[{"/api", {file, "data/api_tokens"}}]` (one per line, `#` comments), or a list mixing them |
 | `cors` | `false` | `#{origins => any \| ["https://app.example"], max_age => 600}` |
 | `openapi` | twbs, 0.1.0 | `#{title, version, description}`, or `false` for no `/openapi.json` and `/docs` |
 | `validate` | `true` | check requests against OpenAPI |

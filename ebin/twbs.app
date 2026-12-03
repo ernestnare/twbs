@@ -17,6 +17,8 @@
                     {ip,loopback},
                     {redirect,false},
                     {routes,[{"/api/users",users_api},{"/demo",twbs_demo}]},
-                    {auth,[{"/api",{env,"TWBS_API_TOKENS"}}]},
+                    {auth,[{"/api",
+                            [{env,"TWBS_API_TOKENS"},
+                             {file,"data/api_tokens"}]}]},
                     {access_log,"log/access.log"}]},
               {links,[{"GitHub","https://github.com/ernestnare/twbs"}]}]}.

@@ -56,7 +56,10 @@
 %%   auth     => [{"/api", ["token1", "token2"]}, {"/admin", {env, "ADMIN_TOKENS"}}]
 %%                                paths that need "Authorization: Bearer <token>";
 %%                                {env, Name} reads comma-separated tokens from
-%%                                an environment variable at start
+%%                                an environment variable at start, {file, Path}
+%%                                one token per line from a file (# comments);
+%%                                a list may mix tokens and both, as in
+%%                                [{env, "API_TOKENS"}, {file, "data/api_tokens"}]
 %%   cors     => #{origins => any | ["https://app.example.com"], max_age => 600}
 %%                                let browser pages from those origins call the
 %%                                server (default false: no CORS headers)
@@ -331,7 +334,7 @@
 	hosts => #{iodata() => host_options()},
 	file_cache => non_neg_integer(),
 	ip => loopback | any | inet:ip_address(),
-	auth => [{iodata(), [iodata()] | {env, string()}}],
+	auth => [{iodata(), token_source()}],
 	cors => #{origins => any | [iodata()], max_age => non_neg_integer()} | false,
 	access_log => file:filename_all() | false,
 	limits => #{atom() => pos_integer()},
@@ -344,6 +347,10 @@
 	metrics => boolean(),
 	validate_responses => boolean(),
 	upload_dir => file:filename_all()}.
+
+%% See tokens/1.
+-type token_source() :: token_place() | [iodata() | token_place()].
+-type token_place() :: {env, string()} | {file, file:filename_all()}.
 
 -type host_options() :: #{
 	routes => [{iodata(), module()}],
@@ -874,13 +881,16 @@ auth_entries([{Prefix, Source} | Rest], Acc) when is_list(Prefix); is_binary(Pre
 		->
 			Entry = {twbs_router:route_key(Prefix), [token_hash(Token) || Token <- Tokens]},
 			auth_entries(Rest, [Entry | Acc]);
-		error -> {error, {bad_auth_tokens, Prefix}}
+		error -> {error, {bad_auth_tokens, Prefix}};
+		Error = {error, _Reason} -> Error
 	end
 ;
 auth_entries(_Auth, _Acc) -> {error, {bad_option, auth}}.
 
-%% A list of tokens, or {env, Name} for a comma-separated list in an
-%% environment variable (none if it isn't set).
+%% Where the tokens come from: {env, Name} for a comma-separated list in an
+%% environment variable, {file, Path} for one token per line in a file, or
+%% a list of tokens and such sources together. An unset variable or a
+%% missing file gives no tokens; a file that can't be read stops the start.
 tokens({env, Name}) when is_list(Name)
 ->
 	case os:getenv(Name) of
@@ -888,14 +898,44 @@ tokens({env, Name}) when is_list(Name)
 		Value -> {ok, [Token || Token <- [string:trim(Part) || Part <- string:lexemes(Value, ",")], Token =/= ""]}
 	end
 ;
-tokens(Tokens) when is_list(Tokens)
+tokens({file, Path}) when is_list(Path); is_binary(Path)
 ->
-	case lists:all(fun is_text/1, Tokens) of
-		true -> {ok, Tokens};
-		false -> error
+	case file:read_file(Path) of
+		{ok, Bytes} -> {ok, file_tokens(Bytes)};
+		{error, enoent} -> {ok, []};
+		{error, Reason} -> {error, {auth_tokens_file, Path, Reason}}
 	end
 ;
+tokens(Sources) when is_list(Sources) -> collect_tokens(Sources, []);
 tokens(_Source) -> error.
+
+collect_tokens([], Acc) -> {ok, lists:append(lists:reverse(Acc))};
+collect_tokens([Source | Rest], Acc) when is_tuple(Source)
+->
+	case tokens(Source) of
+		{ok, Tokens} -> collect_tokens(Rest, [Tokens | Acc]);
+		Error -> Error
+	end
+;
+collect_tokens([Token | Rest], Acc)
+->
+	case is_text(Token) of
+		true -> collect_tokens(Rest, [[Token] | Acc]);
+		false -> error
+	end
+.
+
+%% One token per line, spaces around it ignored; blank lines and lines
+%% starting with # are skipped. Windows editors may save UTF-8 with a BOM,
+%% and Windows PowerShell's > writes UTF-16: both are read as text.
+file_tokens(<<16#EF, 16#BB, 16#BF, Bytes/binary>>) -> file_tokens(Bytes);
+file_tokens(<<16#FF, 16#FE, Bytes/binary>>) -> file_tokens(unicode:characters_to_binary(Bytes, {utf16, little}));
+file_tokens(Bytes) when is_binary(Bytes)
+->
+	Lines = [string:trim(Line) || Line <- binary:split(Bytes, <<"\n">>, [global])],
+	[Line || Line <- Lines, Line =/= <<>>, binary:first(Line) =/= $#]
+;
+file_tokens(_Bytes) -> [].
 
 %% A token from a client is hashed as the bytes it sent, which need not be
 %% UTF-8; one from the options as its UTF-8 bytes.

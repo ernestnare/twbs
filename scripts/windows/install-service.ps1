@@ -12,6 +12,8 @@
 #   - locks the folder down: administrators and SYSTEM own it, LocalService
 #     may read it and write only to data\ and log\, other users get
 #     nothing (vm.args holds the cookie),
+#   - creates data\api_tokens with a random token for /api, unless it
+#     exists,
 #   - stops an Erlang node (werl or erl) holding port 8080,
 #   - installs the service, set to start with Windows, run as
 #     LocalService, and restart the node if it dies,
@@ -49,6 +51,17 @@ try {
     icacls $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' /Q | Out-Null
     foreach ($dir in 'data', 'log') { icacls (Join-Path $root $dir) /grant '*S-1-5-19:(OI)(CI)M' /Q | Out-Null }
     'Folder locked down: administrators and SYSTEM full, LocalService read (write in data\ and log\)'
+
+    # A token for /api, so the API works from the start. It goes to the
+    # file only (which takes data\'s rights), not to the screen or the log.
+    $tokens = Join-Path $root 'data\api_tokens'
+    if (-not (Test-Path $tokens)) {
+        $bytes = New-Object byte[] 32
+        [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        $token = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+        [IO.File]::WriteAllText($tokens, "# Bearer tokens for /api, one per line.`r`n$token`r`n")
+        "Created $tokens with a random API token"
+    }
 
     # Port 8080 must be free: an Erlang node (werl or erl) holding it is
     # stopped; anything else is left alone, and the install stops.

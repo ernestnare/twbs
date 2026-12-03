@@ -75,7 +75,27 @@ anchor(https, Https, Root) when is_map(Https)
 	Files = [{Key, absolute(maps:get(Key, Https), Root)} || Key <- Keys],
 	maps:merge(Https, maps:from_list(Files))
 ;
+anchor(auth, Auth, Root) when is_list(Auth) -> [anchor_auth(Entry, Root) || Entry <- Auth];
+anchor(hosts, Hosts, Root) when is_map(Hosts)
+->
+	maps:from_list([anchor_host(Host, Root) || Host <- maps:to_list(Hosts)])
+;
 anchor(_Key, Value, _Root) -> Value.
+
+%% {file, Path} token sources, alone or in a list.
+anchor_auth({Prefix, Sources}, Root) when is_list(Sources)
+->
+	{Prefix, [anchor_tokens(Source, Root) || Source <- Sources]}
+;
+anchor_auth({Prefix, Source}, Root) -> {Prefix, anchor_tokens(Source, Root)};
+anchor_auth(Entry, _Root) -> Entry.
+
+anchor_tokens({file, Path}, Root) -> {file, absolute(Path, Root)};
+anchor_tokens(Source, _Root) -> Source.
+
+%% A virtual host's docroot and auth.
+anchor_host({Host, Settings}, Root) when is_map(Settings) -> {Host, anchor_paths(Settings, Root)};
+anchor_host(Host, _Root) -> Host.
 
 %% A relative file name joined to Root; anything else (an absolute name,
 %% or false for no access log) as it is.

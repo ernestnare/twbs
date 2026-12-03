@@ -46,6 +46,43 @@ env_tokens_test()
 	end
 .
 
+%% Tokens can come from a file, one per line, read at start and again on
+%% reconfigure. A missing file gives none; a list mixes sources.
+file_tokens_test()
+->
+	Dir = twbs_test_lib:tmp_dir(),
+	File = twbs_test_lib:write_file(Dir, "tokens", <<16#EF, 16#BB, 16#BF, "# not a token\r\n\r\n  one  \r\ntwo\n">>),
+	?assertMatch({error, {auth_tokens_file, Dir, _}}, twbs:start(#{auth => [{"/", {file, Dir}}]})),
+	?assertEqual({error, {bad_auth_tokens, "/"}}, twbs:start(#{auth => [{"/", [{file, 42}]}]})),
+	Auth = [{"/", [{file, File}, {file, filename:join(Dir, "missing")}, "inline"]}],
+	{ok, _} = twbs:start(#{port => ?PORT, auth => Auth}),
+	try
+		?assertEqual(401, status_with_token("")),
+		?assertEqual(404, status_with_token("one")),
+		?assertEqual(404, status_with_token("two")),
+		?assertEqual(404, status_with_token("inline")),
+		?assertEqual(401, status_with_token("# not a token")),
+		_ = twbs_test_lib:write_file(Dir, "tokens", <<"three\n">>),
+		ok = twbs:reconfigure(#{auth => Auth}),
+		?assertEqual(404, status_with_token("three")),
+		?assertEqual(401, status_with_token("one")),
+		%% What Windows PowerShell's "four" > tokens writes.
+		Utf16 = unicode:characters_to_binary("four\r\n", utf8, {utf16, little}),
+		_ = twbs_test_lib:write_file(Dir, "tokens", [<<16#FF, 16#FE>>, Utf16]),
+		ok = twbs:reconfigure(#{auth => Auth}),
+		?assertEqual(404, status_with_token("four")),
+		?assertEqual(401, status_with_token("three"))
+	after
+		ok = twbs:stop()
+	end
+.
+
+status_with_token(Token)
+->
+	{Status, _, _} = twbs_test_lib:req("GET", "/x", [{"Authorization", "Bearer " ++ Token}]),
+	Status
+.
+
 %% Listening on loopback (the default) is not reachable from another
 %% address of this machine, but ip => any is.
 loopback_test()
