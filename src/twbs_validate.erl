@@ -51,6 +51,8 @@
 
 -define(MAX_DIGITS, 1000).           % in an integer of a JSON body, sign included
 -define(MAX_DIGITS_TEXT, "1000").
+-define(MAX_PROBLEMS, 50).           % listed in one answer; checking stops about there
+-define(MAX_PROBLEMS_TEXT, "50").
 -define(UUID,<<"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$">>).
 
 %% ---------------------------------------------------------------------
@@ -139,7 +141,7 @@ check_answer_json(Body, Schema, Doc)
 		->
 			case schema(Schema, Json, Doc) of
 				[] -> ok;
-				Problems -> {mismatch, [detail(#{in => body}, Problem) || Problem <- Problems]}
+				Problems -> {mismatch, details(#{in => body}, Problems)}
 			end
 	catch
 		error:_ -> {mismatch, [#{in => body, message => <<"is not valid JSON">>}]}
@@ -280,7 +282,7 @@ check_parameter(Param = #{<<"name">> := Name, <<"in">> := In}, PathParams, Req, 
 			Value = coerce_parameter(In, Raw, resolve(Schema, Doc)),
 			case schema(Schema, Value, Doc) of
 				[] -> {ok, Name, Value};
-				Problems -> {error, [detail(#{in => In, name => Name}, Problem) || Problem <- Problems]}
+				Problems -> {error, details(#{in => In, name => Name}, Problems)}
 			end
 	end
 ;
@@ -430,7 +432,7 @@ check_form(Req, Schema, Doc)
 			Form = form_object(Parts, resolve(Schema, Doc), Doc),
 			case schema(Schema, Form, Doc) of
 				[] -> {ok, #{form => Form, parts => Parts}};
-				Problems -> {error, 422, [detail(#{in => body}, Problem) || Problem <- Problems]}
+				Problems -> {error, 422, details(#{in => body}, Problems)}
 			end;
 		{error, _} -> {error, 400, [#{in => body, message => <<"is not valid multipart/form-data">>}]}
 	end
@@ -469,7 +471,7 @@ check_json(Body, Schema, Doc)
 		->
 			case schema(Schema, Json, Doc) of
 				[] -> {ok, #{json => Json}};
-				Problems -> {error, 422, [detail(#{in => body}, Problem) || Problem <- Problems]}
+				Problems -> {error, 422, details(#{in => body}, Problems)}
 			end;
 		{error, Message} -> {error, 400, [#{in => body, message => Message}]}
 	end
@@ -517,6 +519,16 @@ find_media(Type, Content)
 is_json(<<"application/json">>) -> true;
 is_json(Type) -> binary:longest_common_suffix([Type, <<"+json">>]) =:= 5.
 
+%% One detail per problem, but no more than ?MAX_PROBLEMS: a body of a
+%% million bad items would otherwise get an answer many times its size.
+%% The last detail then says the list was cut.
+details(Base, Problems) when length(Problems) >= ?MAX_PROBLEMS
+->
+	Listed = [detail(Base, Problem) || Problem <- lists:sublist(Problems, ?MAX_PROBLEMS)],
+	Listed ++ [Base#{message => <<"only the first ", ?MAX_PROBLEMS_TEXT, " problems are listed">>}]
+;
+details(Base, Problems) -> [detail(Base, Problem) || Problem <- Problems].
+
 detail(Base, {<<>>, Message}) -> Base#{message => Message};
 detail(Base, {Field, Message}) -> Base#{field => Field, message => Message}.
 
@@ -526,6 +538,8 @@ detail(Base, {Field, Message}) -> Base#{field => Field, message => Message}.
 
 %% [{Field, Message}] for every problem; [] when Value matches. Field is a
 %% JSON pointer into Value: <<>> for Value itself, <<"/name">>, <<"/tags/2">>.
+%% An array's items and an object's fields are checked only until there are
+%% ?MAX_PROBLEMS problems, so a long list may be cut short.
 -spec schema(term(), term(), map()) -> [{binary(), binary()}].
 schema(Schema, Value, Doc) -> [{pointer(Path), Message} || {Path, Message} <- check(Value, Schema, [], Doc)].
 
@@ -765,17 +779,29 @@ item_problems(Value, Schema, Path, Doc)
 ->
 	Prefix = list(<<"prefixItems">>, Schema),
 	Items = maps:get(<<"items">>, Schema, true),
-	Indexed = lists:zip(lists:seq(0, length(Value) - 1), Value),
-	[Problem || {Index, Item} <- Indexed, Problem <- check_item(Index, Item, Prefix, Items, Path, Doc)]
+	first_problems(item_checks(Value, 0, Prefix, Items), Path, Doc)
 .
 
-check_item(Index, Item, Prefix, Items, Path, Doc)
+%% [{Index, Item, Schema}], with prefixItems' schemas for the first items.
+item_checks([], _Index, _Prefix, _Items) -> [];
+item_checks([Item | Rest], Index, [Sub | Prefix], Items)
 ->
-	check(Item, item_schema(Index, Prefix, Items), [Index | Path], Doc)
-.
+	[{Index, Item, Sub} | item_checks(Rest, Index + 1, Prefix, Items)]
+;
+item_checks([Item | Rest], Index, [], Items) -> [{Index, Item, Items} | item_checks(Rest, Index + 1, [], Items)].
 
-item_schema(Index, Prefix, _Items) when Index < length(Prefix) -> lists:nth(Index + 1, Prefix);
-item_schema(_Index, _Prefix, Items) -> Items.
+%% The problems of each {Key, Value, Schema} in turn, stopping once there
+%% are ?MAX_PROBLEMS: only that many are listed (see details/2), and
+%% checking a million bad items would take seconds.
+first_problems(Checks, Path, Doc) -> first_problems(Checks, Path, Doc, [], 0).
+
+first_problems([], _Path, _Doc, Acc, _Count) -> lists:append(lists:reverse(Acc));
+first_problems(_Checks, _Path, _Doc, Acc, Count) when Count >= ?MAX_PROBLEMS -> lists:append(lists:reverse(Acc));
+first_problems([{Key, Value, Schema} | Rest], Path, Doc, Acc, Count)
+->
+	Problems = check(Value, Schema, [Key | Path], Doc),
+	first_problems(Rest, Path, Doc, [Problems | Acc], Count + length(Problems))
+.
 
 unique(Value, Schema, Path)
 ->
@@ -806,7 +832,7 @@ missing(Value, Schema, Path)
 known(Value, Properties, Path, Doc)
 ->
 	Listed = [{Name, Item, Sub} || {Name, Item} <- maps:to_list(Value), {ok, Sub} <- [maps:find(Name, Properties)]],
-	[Problem || {Name, Item, Sub} <- Listed, Problem <- check(Item, Sub, [Name | Path], Doc)]
+	first_problems(Listed, Path, Doc)
 .
 
 %% Fields that properties doesn't list, against additionalProperties
@@ -817,8 +843,8 @@ additional(Value, Properties, Schema, Path, Doc)
 		true -> [];
 		Sub
 		->
-			Others = [{Name, Item} || {Name, Item} <- maps:to_list(Value), not maps:is_key(Name, Properties)],
-			[Problem || {Name, Item} <- Others, Problem <- check(Item, Sub, [Name | Path], Doc)]
+			Others = [{Name, Item, Sub} || {Name, Item} <- maps:to_list(Value), not maps:is_key(Name, Properties)],
+			first_problems(Others, Path, Doc)
 	end
 .
 

@@ -64,6 +64,18 @@ combinators_test()
 	?assertEqual([{<<>>, <<"must be one of: \"a\", \"b\"">>}], problems(#{<<"enum">> => [<<"a">>, <<"b">>]}, <<"c">>))
 .
 
+%% Checking stops at about 50 problems, however many items are wrong.
+many_problems_test()
+->
+	Strings = #{<<"type">> => <<"array">>, <<"items">> => #{<<"type">> => <<"string">>}},
+	Problems = problems(Strings, lists:duplicate(10000, 1)),
+	?assert(length(Problems) >= 50 andalso length(Problems) < 100),
+	?assertEqual({<<"/0">>, <<"must be string">>}, hd(Problems)),
+	Closed = #{<<"type">> => <<"object">>, <<"additionalProperties">> => false},
+	Fields = maps:from_list([{integer_to_binary(N), N} || N <- lists:seq(1, 10000)]),
+	?assert(length(problems(Closed, Fields)) < 100)
+.
+
 ref_test()
 ->
 	Doc = #{<<"components">> => #{<<"schemas">> => #{<<"Id">> => #{<<"type">> => <<"integer">>}}}},
@@ -96,6 +108,7 @@ tests(ok)
 		{"literal path beats a template", ?_test(literal_path())},
 		{"valid body handed over as json", ?_test(good_body())},
 		{"every body problem listed", ?_test(bad_body())},
+		{"long problem lists cut short", ?_test(many_problems())},
 		{"Content-Type checked", ?_test(content_type())},
 		{"form fields converted and handed over", ?_test(good_form())},
 		{"form problems listed together", ?_test(bad_form())},
@@ -166,6 +179,20 @@ bad_body()
 	Huge = long_size(900000),
 	{Micros, {400, _, _}} = timer:tc(fun twbs_test_lib:req/4, ["POST", "/t/items", [?JSON], Huge]),
 	?assert(Micros < 500000)
+.
+
+%% 250000 tags of the wrong type: one problem each would be a 16 MB answer
+%% after seconds of work. 50 are listed, then a note that there were more.
+many_problems()
+->
+	Tags = lists:join(",", lists:duplicate(250000, "1")),
+	Item = iolist_to_binary(["{\"name\":\"ab\",\"tags\":[", Tags, "]}"]),
+	{Micros, {422, _, Body}} = timer:tc(fun twbs_test_lib:req/4, ["POST", "/t/items", [?JSON], Item]),
+	?assert(Micros < 1000000),
+	?assert(byte_size(Body) < 10000),
+	#{<<"details">> := Details} = json:decode(Body),
+	?assertEqual(51, length(Details)),
+	?assertEqual(<<"only the first 50 problems are listed">>, maps:get(<<"message">>, lists:last(Details)))
 .
 
 long_size(Digits) -> iolist_to_binary(["{\"name\":\"ab\",\"size\":", binary:copy(<<"9">>, Digits), "}"]).

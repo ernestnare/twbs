@@ -217,7 +217,8 @@
 %% Both follow auth prefixes like any other path; Swagger UI can't send a
 %% token for /openapi.json, so under auth /docs only works outside a
 %% browser. Integers in JSON bodies, forms and query strings may have at
-%% most 1000 digits; longer ones get 400.
+%% most 1000 digits; longer ones get 400. An answer lists at most 50
+%% problems, and checking stops about there.
 %%
 %% openapi/0 returns #{paths => #{<<"/">> => ..., <<"/{id}">> => ...},
 %% components => #{schemas => #{...}}}, with paths relative to wherever

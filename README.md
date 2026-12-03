@@ -394,8 +394,10 @@ text turned into the type each property wants (`"3"` becomes `3` for an
 integer), and a file counting as its filename. With `validate_responses`,
 answers that don't match are logged. Integers in a JSON body, a form
 or a query string may have at most 1000 digits; a longer one gets 400
-before any CPU is spent on it. The details are in
-`src/twbs_validate.erl`.
+before any CPU is spent on it. An answer lists at most 50 problems, the
+last detail saying so when there were more, and checking stops about
+there, so a body of many bad items costs no more than a few. The
+details are in `src/twbs_validate.erl`.
 
 `/openapi.json` and `/docs` follow `auth` like any other path, so an
 `auth` prefix of `"/"` hides the API description from anyone without a
