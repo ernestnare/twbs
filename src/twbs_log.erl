@@ -37,13 +37,39 @@ text_line({report, Access = #{type := access}})
 ->
 	#{client := Client, scheme := Scheme, method := Method, path := Path, status := Status} = Access,
 	#{bytes := Bytes, ms := Ms, agent := Agent, request_id := Id} = Access,
-	Fields = [Client, atom_to_list(Scheme), text(Method), text(Path), integer_to_list(Status), integer_to_list(Bytes)],
-	[lists:join(" ", Fields), " ", integer_to_list(Ms), "ms \"", text(Agent), "\" ", text(Id)]
+	Fields = [
+		Client,
+		atom_to_list(Scheme),
+		field(Method),
+		field(Path),
+		integer_to_list(Status),
+		integer_to_list(Bytes)],
+	[lists:join(" ", Fields), " ", integer_to_list(Ms), "ms \"", field(Agent), "\" ", field(Id)]
 ;
-text_line(Msg) -> one_line(message(Msg)).
+text_line(Msg) -> controls(one_line(message(Msg))).
 
 %% Crash reports print terms over several lines; keep each event on one.
 one_line(Text) -> re:replace(Text, "\\n\\s*", " ", [global, unicode, {return, binary}]).
+
+%% What a client sent, as one field of a text line: a quote would end the
+%% field early and let the rest pass for fields of its own, and control
+%% characters (an escape sequence, say) would act on the terminal showing
+%% the log. So quotes and backslashes get a backslash, and control
+%% characters are written as \xHH.
+field(Value) -> escape(text(Value), fun field_char/1).
+
+field_char($") -> <<"\\\"">>;
+field_char($\\) -> <<"\\\\">>;
+field_char(Char) -> control_char(Char).
+
+%% Other events may hold a client's bytes too (a path in an error).
+controls(Text) -> escape(Text, fun control_char/1).
+
+control_char(Char) when Char < 32; Char =:= 127 -> iolist_to_binary(io_lib:format("\\x~2.16.0b", [Char]));
+control_char(Char) -> <<Char>>.
+
+%% Byte by byte: UTF-8 sequences have no bytes below 128, so they pass.
+escape(Text, Escape) -> << <<(Escape(Char))/binary>> || <<Char>> <= Text >>.
 
 %% ---------------------------------------------------------------------
 %% json

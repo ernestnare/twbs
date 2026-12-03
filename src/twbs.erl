@@ -114,8 +114,9 @@
 %%   trusted_proxies => [{127,0,0,1}, {{10,0,0,0}, 8}]
 %%                                reverse proxies in front (addresses or
 %%                                networks): from them, X-Forwarded-For gives
-%%                                the client and X-Forwarded-Proto the scheme
-%%                                (default []: both headers ignored)
+%%                                the client and X-Forwarded-Proto the scheme,
+%%                                both read from the right, past the trusted
+%%                                proxies (default []: both headers ignored)
 %%   rate_limit => #{requests => 600, per => 60, auth_failures => 10}
 %%                                per client per window of per seconds: more
 %%                                requests get 429 with Retry-After, and after

@@ -3,10 +3,12 @@
 %% One test for each security problem found in review, so none can come
 %% back: static files reached past auth or the hidden-file rule by other
 %% letter case or 8.3 names, request smuggling with doubled framing
-%% headers, response splitting through handler headers, clients that
-%% never read, redirects to other hosts, upload folders others control,
-%% CSRF cookies others can plant or a compressed page can leak, WebSockets
-%% opened from other sites, and request ids made up by clients.
+%% headers or signed lengths, response splitting through handler headers,
+%% clients that never read, redirects to other hosts, upload folders others
+%% control, CSRF cookies others can plant or a compressed page can leak,
+%% WebSockets opened from other sites, and request ids made up by clients.
+%% (Forged schemes behind proxies, forged access log lines and CSRF with
+%% Basic auth are tested with their features.)
 
 -include_lib("eunit/include/eunit.hrl").
 
@@ -24,7 +26,7 @@ security_test_()
 ->
 	{timeout, 120, [
 		{"static paths must match names exactly", ?_test(exact_names())},
-		{"doubled Content-Length or Transfer-Encoding refused", ?_test(with(#{}, fun framing/0))},
+		{"doubled framing headers, signed lengths and chunk sizes refused", ?_test(with(#{}, fun framing/0))},
 		{"line breaks in handler headers refused", ?_test(with(#{}, fun header_injection/0))},
 		{"a client that never reads is dropped", ?_test(slow_reader())},
 		{"folder redirects stay on this host", ?_test(redirect())},
@@ -96,7 +98,19 @@ framing()
 	?assertMatch({400, _, _}, raw(Same)),
 	Chunked = <<"POST /t/x HTTP/1.1\r\nHost: x\r\n",
 		"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n">>,
-	?assertMatch({400, _, _}, raw(Chunked))
+	?assertMatch({400, _, _}, raw(Chunked)),
+	%% Digits only: "+2" or "0x2" is what a proxy in front may read
+	%% differently, or refuse.
+	Post = <<"POST /t/x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n">>,
+	?assertMatch({400, _, _}, raw([Post, <<"Content-Length: +2\r\n\r\nhi">>])),
+	?assertMatch({400, _, _}, raw([Post, <<"Content-Length: 2.0\r\n\r\nhi">>])),
+	?assertMatch({200, _, _}, raw([Post, <<"Content-Length: 2\r\n\r\nhi">>])),
+	Chunks = [Post, <<"Transfer-Encoding: chunked\r\n\r\n">>],
+	?assertMatch({400, _, _}, raw([Chunks, <<"+2\r\nhi\r\n0\r\n\r\n">>])),
+	?assertMatch({400, _, _}, raw([Chunks, <<"0x2\r\nhi\r\n0\r\n\r\n">>])),
+	?assertMatch({400, _, _}, raw([Chunks, <<" 2\r\nhi\r\n0\r\n\r\n">>])),
+	?assertMatch({200, _, _}, raw([Chunks, <<"2 ;name=value\r\nhi\r\n0\r\n\r\n">>])),
+	?assertMatch({200, _, _}, raw([Chunks, <<"A\r\n0123456789\r\n0\r\n\r\n">>]))
 .
 
 header_injection()

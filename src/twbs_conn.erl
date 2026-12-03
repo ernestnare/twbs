@@ -321,8 +321,9 @@ client(Ip) -> inet:ntoa(Ip).
 %% Reverse proxies. Behind a trusted proxy the client is the right-most
 %% X-Forwarded-For address that isn't a trusted proxy itself: a client can
 %% put anything into the header, but only to the left of what its proxy
-%% adds. The scheme comes from X-Forwarded-Proto. Without a trusted proxy
-%% in front, both headers are ignored and the client is the peer.
+%% adds. The scheme comes from X-Forwarded-Proto, read the same way. Without
+%% a trusted proxy in front, both headers are ignored and the client is the
+%% peer.
 %% ---------------------------------------------------------------------
 
 forwarded(Req = #{peer := Peer, headers := Headers, scheme := Scheme}, Proxies)
@@ -333,21 +334,23 @@ forwarded(Req = #{peer := Peer, headers := Headers, scheme := Scheme}, Proxies)
 		true
 		->
 			Chain = [PeerIp | lists:reverse(forwarded_for(header(<<"x-forwarded-for">>, Headers)))],
-			Proto = forwarded_proto(header(<<"x-forwarded-proto">>, Headers), Scheme),
-			Req#{client => first_untrusted(Chain, Proxies), scheme => Proto}
+			{Client, Hops} = first_untrusted(Chain, Proxies, 0),
+			Proto = forwarded_proto(header(<<"x-forwarded-proto">>, Headers), Hops, Scheme),
+			Req#{client => Client, scheme => Proto}
 	end
 .
 
 peer_ip({Ip, _Port}) -> Ip;
 peer_ip(_Peer) -> undefined.
 
-%% All of the chain trusted: the left-most address is the best there is.
-first_untrusted([Ip], _Proxies) -> Ip;
-first_untrusted([Ip | Rest], Proxies)
+%% The client, and how many trusted proxies are in front of it. All of the
+%% chain trusted: the left-most address is the best there is.
+first_untrusted([Ip], _Proxies, Hops) -> {Ip, Hops};
+first_untrusted([Ip | Rest], Proxies, Hops)
 ->
 	case trusted(Ip, Proxies) of
-		true -> first_untrusted(Rest, Proxies);
-		false -> Ip
+		true -> first_untrusted(Rest, Proxies, Hops + 1);
+		false -> {Ip, Hops}
 	end
 .
 
@@ -371,10 +374,18 @@ forwarded_address(Text)
 	end
 .
 
-forwarded_proto(undefined, Scheme) -> Scheme;
-forwarded_proto(Value, Scheme)
+%% A proxy that adds to X-Forwarded-Proto rather than replacing it leaves
+%% whatever the client sent on the left, so the left-most value can be
+%% made up ("https, http"). The scheme is the value the trusted proxy that
+%% the client reached added: counted from the right, one per trusted proxy
+%% (Hops of them), and never further left than that. A proxy that replaces
+%% the header leaves one value, its own.
+forwarded_proto(undefined, _Hops, Scheme) -> Scheme;
+forwarded_proto(Value, Hops, Scheme)
 ->
-	case twbs_text:lower(twbs_text:trim(hd(binary:split(Value, <<",">>)))) of
+	FromRight = lists:reverse(binary:split(Value, <<",">>, [global])),
+	Index = max(0, min(Hops - 1, length(FromRight) - 1)),
+	case twbs_text:lower(twbs_text:trim(lists:nth(Index + 1, FromRight))) of
 		<<"https">> -> https;
 		<<"http">> -> http;
 		_ -> Scheme
@@ -580,15 +591,21 @@ read_body(Conn, Headers, Deadline, #{max_body := MaxBody, max_upload := MaxUploa
 	end
 .
 
+%% Digits only (RFC 9112, 6.3): binary_to_integer/1 would also take "+7",
+%% which a proxy in front may read differently, or refuse, and then the
+%% two would disagree on where the request ends.
 content_length(Bin)
 ->
-	try binary_to_integer(twbs_text:trim(Bin)) of
-		Len when Len >= 0 -> {ok, Len};
-		_ -> error
-	catch
-		error:badarg -> error
+	Digits = twbs_text:trim(Bin),
+	case Digits =/= <<>> andalso lists:all(fun digit/1, binary_to_list(Digits)) of
+		true -> {ok, binary_to_integer(Digits)};
+		false -> error
 	end
 .
+
+digit(Char) -> Char >= $0 andalso Char =< $9.
+
+hex_digit(Char) -> digit(Char) orelse (Char >= $a andalso Char =< $f) orelse (Char >= $A andalso Char =< $F).
 
 %% How is {length, Len} for a Content-Length body or {chunked, MaxBody}.
 recv_body(Conn, Headers, How, Deadline)
@@ -656,14 +673,24 @@ read_chunks(Conn, Acc, Total, Deadline, MaxBody)
 	end
 .
 
+%% Hex digits only, right at the start of the line; spaces may come before
+%% an extension (RFC 9112, 7.1.1).
 chunk_size(Line)
 ->
-	[Hex | _] = binary:split(Line, [<<";">>, <<"\r">>, <<"\n">>]),
-	try binary_to_integer(twbs_text:trim(Hex), 16) of
-		Len when Len >= 0 -> {ok, Len};
-		_ -> error
-	catch
-		error:badarg -> error
+	[Size | _] = binary:split(Line, [<<";">>, <<"\r">>, <<"\n">>]),
+	Hex = trailing_blanks_off(Size),
+	case Hex =/= <<>> andalso lists:all(fun hex_digit/1, binary_to_list(Hex)) of
+		true -> {ok, binary_to_integer(Hex, 16)};
+		false -> error
+	end
+.
+
+trailing_blanks_off(<<>>) -> <<>>;
+trailing_blanks_off(Bin)
+->
+	case binary:last(Bin) of
+		Blank when Blank =:= $\s; Blank =:= $\t -> trailing_blanks_off(binary:part(Bin, 0, byte_size(Bin) - 1));
+		_ -> Bin
 	end
 .
 

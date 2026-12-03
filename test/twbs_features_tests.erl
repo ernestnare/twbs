@@ -97,6 +97,13 @@ trusted()
 	Headers = [{"X-Forwarded-For", "6.6.6.6, 203.0.113.7, 127.0.0.5"}, {"X-Forwarded-Proto", "https"}],
 	{200, _, Body} = req("GET", "/t/x", Headers),
 	?assertMatch(#{<<"client">> := <<"203.0.113.7">>, <<"scheme">> := <<"https">>}, json(Body)),
+	%% A proxy that adds to X-Forwarded-Proto leaves the client's own value on
+	%% the left: the scheme is the one the proxy the client reached added.
+	{200, _, Added} = req("GET", "/t/x", [{"X-Forwarded-Proto", "https, http"}]),
+	?assertMatch(#{<<"scheme">> := <<"http">>}, json(Added)),
+	Chain = [{"X-Forwarded-For", "203.0.113.7, 127.0.0.5"}, {"X-Forwarded-Proto", "http, https, http"}],
+	{200, _, Two} = req("GET", "/t/x", Chain),
+	?assertMatch(#{<<"client">> := <<"203.0.113.7">>, <<"scheme">> := <<"https">>}, json(Two)),
 	{200, _, Body6} = req("GET", "/t/x", [{"X-Forwarded-For", "[2001:db8::1]:4711"}]),
 	?assertMatch(#{<<"client">> := <<"2001:db8::1">>}, json(Body6))
 .

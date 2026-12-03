@@ -311,12 +311,21 @@ twbs_session:put(Req, Session#{<<"user">> => 42}, {200, Headers, Body})
 ```
 
 A session is signed, not encrypted: the browser can read it but not change
-it. Over HTTPS the cookies are named `__Host-twbs_session` and
+it. Nothing is stored on the server, so logging out (`twbs_session:clear/2`)
+removes the cookie from that browser but can't revoke a copy of it: a
+copied cookie works until `max_age` runs out. Keep `max_age` short for
+sessions that matter; changing `secret` ends every session at once.
+
+Over HTTPS the cookies are named `__Host-twbs_session` and
 `__Host-twbs_csrf`, which browsers accept only from this exact host over
 HTTPS, so a sibling subdomain can't plant them. The CSRF token a page gets
-is masked differently in every response, so gzip can't leak it (BREACH). With `csrf => true`, every request has a `csrf_token`. Put it in a form's
+is masked differently in every response, so gzip can't leak it (BREACH).
+
+With `csrf => true`, every request has a `csrf_token`. Put it in a form's
 hidden `_csrf` field, or send it in an `X-CSRF-Token` header. A POST, PUT,
-PATCH or DELETE that carries cookies without the right token gets 403. See
+PATCH or DELETE that carries cookies without the right token gets 403,
+unless it carries a Bearer token in `Authorization` (Basic credentials
+don't count: browsers send those by themselves). See
 `src/twbs_session.erl` and `src/twbs_csrf.erl`.
 
 ### Middleware
@@ -478,7 +487,10 @@ is now.
 - **Logs**: messages go through `logger`, domain `[twbs]`. Each request is
   one line in domain `[twbs, access]`, which `access_log` writes to a file:
   text, or JSON with `log_format => json`. Every request has an ID, sent
-  back as `X-Request-Id` and in its log line.
+  back as `X-Request-Id` and in its log line. In text lines, quotes and
+  backslashes from the client get a backslash and control characters are
+  written as `\xHH`, so a request can't forge fields or send escape codes
+  to a terminal.
 - **Events**: `twbs_events:attach/4` hands you request start and stop,
   handler crashes and timeouts, rate limits and refused connections, the
   way the telemetry library does (`/metrics` is built on them):
@@ -501,7 +513,10 @@ twbs:start(#{trusted_proxies => [{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}]}).
 ```
 
 From those addresses, the client comes from `X-Forwarded-For` and the
-scheme from `X-Forwarded-Proto`. From any other address, both headers are
+scheme from `X-Forwarded-Proto`, each read from the right: the client is
+the right-most address that isn't a trusted proxy, and the scheme is the
+value the proxy it reached added, so whatever the client put on the left
+of either header is ignored. From any other address, both headers are
 ignored. Rate limits then count the real clients, and the proxy's own
 connections don't count against `max_client_connections`.
 

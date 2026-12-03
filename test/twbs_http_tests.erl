@@ -256,7 +256,14 @@ access_log(#{log := Log})
 	ok = logger_std_h:filesync(twbs_access_log),
 	{ok, Lines} = file:read_file(Log),
 	?assertNotEqual(nomatch, binary:match(Lines, <<"127.0.0.1 http GET /page.txt 200 4400 ">>)),
-	?assertNotEqual(nomatch, binary:match(Lines, <<"\"eunit\"">>))
+	?assertNotEqual(nomatch, binary:match(Lines, <<"\"eunit\"">>)),
+	%% A quote can't end the field early, and control characters are written
+	%% as \xHH rather than sent to the terminal showing the log.
+	_ = req("GET", "/page.txt", [{"User-Agent", <<"x\" 999 \"forged\e[31m">>}]),
+	ok = logger_std_h:filesync(twbs_access_log),
+	{ok, After} = file:read_file(Log),
+	?assertNotEqual(nomatch, binary:match(After, <<"\"x\\\" 999 \\\"forged\\x1b[31m\"">>)),
+	?assertEqual(nomatch, binary:match(After, <<27>>))
 .
 
 header_limits()

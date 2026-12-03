@@ -160,7 +160,11 @@ csrf()
 	{200, Again, _} = req("GET", "/t/x", [Jar]),
 	?assertEqual(undefined, set_cookie(<<"twbs_csrf">>, Again)),
 	?assertMatch({200, _, _}, req("POST", "/t/x", [Jar, {"Authorization", "Bearer x"}], <<"{}">>)),
-	?assertMatch({200, _, _}, req("POST", "/t/x", [?JSON], <<"{}">>))
+	?assertMatch({200, _, _}, req("POST", "/t/x", [?JSON], <<"{}">>)),
+	{Trace, _, _} = req("TRACE", "/t/x", [Jar]),
+	?assertNotEqual(403, Trace),
+	%% Browsers send Basic credentials by themselves, as they do cookies.
+	?assertMatch({403, _, _}, req("POST", "/t/x", [Jar, {"Authorization", "Basic dXNlcjpwYXNz"}], <<"{}">>))
 .
 
 session(Headers)

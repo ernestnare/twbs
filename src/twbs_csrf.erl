@@ -14,9 +14,10 @@
 %% A POST, PUT, PATCH or DELETE (any method but GET, HEAD, OPTIONS and
 %% TRACE) that sends cookies must bring the token back, in the
 %% X-CSRF-Token header or a _csrf form field (urlencoded, or multipart up
-%% to max_body), or it gets 403. Requests with an Authorization header, or
-%% with no cookies at all, are let through: a page on another site can't
-%% make a browser add those.
+%% to max_body), or it gets 403. Requests with a Bearer token in the
+%% Authorization header, or with no cookies at all, are let through: a page
+%% on another site can't make a browser add those. Basic, Digest and NTLM
+%% credentials don't count, as browsers send those by themselves.
 %%
 %% The token is a random value signed with the secret, kept in the
 %% twbs_csrf cookie (readable by the page's scripts, so they can send it).
@@ -42,7 +43,7 @@
 -define(HOST_COOKIE, <<"__Host-twbs_csrf">>).
 -define(FIELD, <<"_csrf">>).
 -define(HEADER, <<"x-csrf-token">>).
--define(SAFE, ['GET', 'HEAD', 'OPTIONS', <<"TRACE">>]).
+-define(SAFE, ['GET', 'HEAD', 'OPTIONS', 'TRACE']).
 
 -spec token(twbs:request()) -> binary() | undefined.
 token(Req) -> maps:get(csrf_token, Req, undefined).
@@ -119,7 +120,18 @@ needs_token(Method, Headers)
 ->
 	not lists:member(Method, ?SAFE)
 		andalso lists:keymember(<<"cookie">>, 1, Headers)
-		andalso not lists:keymember(<<"authorization">>, 1, Headers)
+		andalso not bearer(Headers)
+.
+
+%% Browsers add Basic, Digest and NTLM credentials to a request by
+%% themselves, as they do cookies, so only a Bearer token shows that the
+%% page's own script sent it.
+bearer(Headers)
+->
+	case lists:keyfind(<<"authorization">>, 1, Headers) of
+		{_, <<Scheme:7/binary, _/binary>>} -> twbs_text:lower(Scheme) =:= <<"bearer ">>;
+		_ -> false
+	end
 .
 
 new_token() -> twbs_session:sign(base64:encode(crypto:strong_rand_bytes(24), #{mode => urlsafe, padding => false})).
