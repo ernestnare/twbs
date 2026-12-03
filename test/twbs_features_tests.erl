@@ -341,7 +341,7 @@ file_cache()
 ->
 	Dir = twbs_test_lib:tmp_dir(),
 	File = twbs_test_lib:write_file(Dir, "a.txt", <<"one">>),
-	with(#{docroot => Dir, file_cache => 300}, fun file_cache/1, [File]),
+	with(#{docroot => Dir, file_cache => 1000}, fun file_cache/1, [File]),
 	with(#{docroot => Dir, file_cache => 0}, fun no_file_cache/1, [File]),
 	?assertEqual({error, {bad_option, file_cache}}, twbs:start(#{file_cache => -1}))
 .
@@ -350,16 +350,19 @@ file_cache(File)
 ->
 	?assertMatch({200, _, <<"one">>}, req("GET", "/a.txt")),
 	ok = file:write_file(File, <<"two!">>),
-	%% Within the 300 ms the lookup, contents included, is trusted...
+	%% Within the second the lookup, contents included, is trusted (a slow
+	%% CI machine can take hundreds of milliseconds to write a file)...
 	?assertMatch({200, _, <<"one">>}, req("GET", "/a.txt")),
 	%% ...then the file is looked at again.
-	timer:sleep(400),
+	timer:sleep(1100),
 	?assertMatch({200, _, <<"two!">>}, req("GET", "/a.txt")),
 	%% Missing files are remembered too, and reconfigure/1 forgets everything.
+	%% A minute, so the 404 is still remembered however slow the write is.
+	ok = twbs:reconfigure(#{file_cache => 60000}),
 	?assertMatch({404, _, _}, req("GET", "/b.txt")),
 	_ = twbs_test_lib:write_file(filename:dirname(File), "b.txt", <<"b">>),
 	?assertMatch({404, _, _}, req("GET", "/b.txt")),
-	ok = twbs:reconfigure(#{file_cache => 300}),
+	ok = twbs:reconfigure(#{file_cache => 60000}),
 	?assertMatch({200, _, <<"b">>}, req("GET", "/b.txt")),
 	%% Ranges come from the cached contents.
 	?assertMatch({206, _, <<"wo">>}, req("GET", "/a.txt", [{"Range", "bytes=1-2"}]))
