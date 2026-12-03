@@ -186,10 +186,16 @@ sys_messages()
 .
 
 %% A start that fails in init returns the error, without taking the
-%% linked caller down.
+%% linked caller down. Linux and macOS refuse to bind a port that earlier
+%% tests' connections still hold in TIME_WAIT unless reuseaddr is set.
+%% Windows doesn't need it, and there it means sharing the port.
 failed_start_test()
 ->
-	{ok, Blocker} = gen_tcp:listen(?PORT, [{ip, loopback}]),
+	Reuse = case os:type() of
+		{win32, _} -> [];
+		_ -> [{reuseaddr, true}]
+	end,
+	{ok, Blocker} = gen_tcp:listen(?PORT, [{ip, loopback} | Reuse]),
 	try
 		?assertMatch({error, {listen_failed, ?PORT, _}}, twbs:start_link(#{port => ?PORT})),
 		?assertEqual(undefined, whereis(twbs)),
@@ -200,12 +206,21 @@ failed_start_test()
 .
 
 %% While twbs listens on every address, nobody can take over the port on
-%% one of them (Windows would allow that without exclusiveaddruse).
+%% one of them (Windows would allow that without exclusiveaddruse). macOS
+%% still lets a program of the same user do it, so there the test only
+%% makes sure the socket it got is closed again.
 port_not_shared_test()
 ->
 	{ok, _} = twbs:start(#{port => ?PORT, ip => any}),
 	try
-		?assertMatch({error, _}, gen_tcp:listen(?PORT, [{ip, loopback}, {reuseaddr, true}]))
+		case {os:type(), gen_tcp:listen(?PORT, [{ip, loopback}, {reuseaddr, true}])} of
+			{_, {error, _}} -> ok;
+			{{unix, darwin}, {ok, Taken}} -> gen_tcp:close(Taken);
+			{_, {ok, Taken}}
+			->
+				gen_tcp:close(Taken),
+				error(port_taken_over)
+		end
 	after
 		ok = twbs:stop()
 	end

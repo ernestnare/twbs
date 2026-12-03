@@ -9,7 +9,7 @@
 -define(DEFAULT_ACCEPTORS, 10).
 -define(GZIP_MIN, 1024).             % smaller text files aren't worth gzipping
 -define(GZIP_MAX, 1048576).          % bigger ones are streamed as they are
--define(FILE_CHUNK, 65536).          % reads when streaming over TLS
+-define(FILE_CHUNK, 65536).          % bytes per read and write when sending a file
 -define(UNIX_EPOCH, 62167219200).    % gregorian seconds at 1970-01-01
 -define(ACCESS_HANDLER, twbs_access_log).
 -define(CONSOLE_HANDLER, twbs_console).

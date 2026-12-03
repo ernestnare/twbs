@@ -253,8 +253,8 @@
 %%
 %% Static files
 %% ------------
-%% Files are streamed, never read whole into memory (sendfile over plain
-%% HTTP). Every file gets an ETag and Last-Modified, with Cache-Control:
+%% Files are streamed in 64 KB chunks, never read whole into memory, and
+%% send_timeout covers every chunk. Every file gets an ETag and Last-Modified, with Cache-Control:
 %% no-cache, so browsers revalidate and get a short 304 when nothing
 %% changed. A single "Range: bytes=..." gets 206 (or 416 when it is past
 %% the end). Text files between 1 KB and 1 MB are gzipped for clients
@@ -1393,8 +1393,9 @@ close_socket(https, LSock) -> ssl:close(LSock).
 %%
 %% On Windows another program may bind a more specific address on a port
 %% that is already in use (127.0.0.1:8080 while twbs has 0.0.0.0:8080) and
-%% take over that traffic. exclusiveaddruse stops it; other systems don't
-%% allow it in the first place.
+%% take over that traffic; exclusiveaddruse stops it. Linux doesn't allow
+%% it at all. macOS allows it only to programs of the same user, which
+%% could interfere with twbs anyway, and has no option to stop it.
 socket_options(Address, #{limits := #{max_header_size := MaxHeader}})
 ->
 	Family = case tuple_size(Address) of

@@ -138,30 +138,22 @@ one_line(Text) -> binary:replace(iolist_to_binary(Text), [<<"\r">>, <<"\n">>], <
 
 data_lines(Text) -> binary:split(iolist_to_binary(Text), [<<"\r\n">>, <<"\n">>, <<"\r">>], [global]).
 
-%% sendfile hands the copying to the operating system over plain TCP; TLS
-%% has to encrypt every byte, so there the file is read in chunks. The
-%% file is opened raw first: sendfile given a file name fails with badarg
-%% on Windows.
+%% The file goes out in chunks of ?FILE_CHUNK bytes, each an ordinary
+%% socket write, over HTTP and HTTPS alike. file:sendfile would hand the
+%% copying to the kernel over plain TCP, but on Linux send_timeout doesn't
+%% apply to it: a client that asks for a big file and never reads would
+%% hold its connection forever.
 send_file(Conn, {file, File, Offset, Length})
 ->
 	case file:open(File, [read, raw, binary]) of
 		{ok, Fd}
 		->
-			Sent = send_open_file(Conn, Fd, Offset, Length),
+			Sent = send_chunks(Conn, Fd, Offset, Length, 0),
 			_ = file:close(Fd),
 			Sent;
 		{error, _} -> 0
 	end
 .
-
-send_open_file({gen_tcp, Sock}, Fd, Offset, Length)
-->
-	case file:sendfile(Fd, Sock, Offset, Length, []) of
-		{ok, Sent} -> Sent;
-		{error, _} -> 0
-	end
-;
-send_open_file(Conn = {ssl, _Sock}, Fd, Offset, Length) -> send_chunks(Conn, Fd, Offset, Length, 0).
 
 send_chunks(_Conn, _Fd, _Offset, 0, Sent) -> Sent;
 send_chunks(Conn, Fd, Offset, Left, Sent)
