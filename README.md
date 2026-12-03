@@ -263,6 +263,13 @@ For Server-Sent Events, return `twbs:sse(fun produce/1)` and send events with
 server stops, a waiting producer gets the message `{twbs, stopping}`, and a
 polling one can ask `twbs:stopping()`. Either way it should return then.
 
+When a stream has sent nothing for 15 seconds, twbs sends a comment line
+(`: ping`) itself, so proxies don't cut it off for being quiet, and a
+client that has gone is noticed within about two of those. Its producer
+then gets `{twbs, stopping}` too, while the server runs on.
+`twbs:sse(fun produce/1, #{heartbeat => 5000})` changes the interval, and
+`false` turns the comment lines off.
+
 ### WebSockets
 
 Return `twbs_ws:upgrade(Req, CallbackModule, Arg)`. The callback module

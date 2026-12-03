@@ -196,6 +196,9 @@
 %% When the server stops, a producer waiting in receive gets the message
 %% {twbs, stopping}, and one that doesn't can ask twbs:stopping(); either
 %% way it should return, or the stream is cut off after drain_timeout.
+%% An SSE stream that has sent nothing for 15 s gets a comment line from
+%% twbs, which keeps proxies from cutting it off and shows when the client
+%% has gone: its producer then gets {twbs, stopping} as well.
 %%
 %% WebSockets: return twbs_ws:upgrade(Req, CallbackModule, Arg); see
 %% twbs_ws.erl.
@@ -317,7 +320,7 @@
          add_route/2, add_route/3, remove_route/1, remove_route/2, routes/0, routes/1,
          reconfigure/1,
          reload_certificates/0,
-         send_chunk/2, sse/1, send_event/2, stopping/0]).
+         send_chunk/2, sse/1, sse/2, send_event/2, stopping/0]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3, format_status/1]).
 
@@ -405,7 +408,7 @@
 -type body() :: iodata() | {stream, fun((stream()) -> term())} | {websocket, module(), term(), twbs_ws:options()}.
 
 -type conn() :: {gen_tcp, inet:socket()} | {ssl, ssl:sslsocket()}.
--opaque stream() :: {twbs_stream, conn(), chunked | close}.
+-opaque stream() :: {twbs_stream, conn(), chunked | close} | {twbs_sse, pid()}.
 
 %% A Server-Sent Event; a bare iodata() is the same as #{data => Data}.
 -type event() :: iodata() | #{
@@ -542,7 +545,7 @@ reload_certificates() -> call(reload_certificates).
 %% Sends part of a streamed body. {error, _} once the client has gone, so
 %% the producer should stop then.
 -spec send_chunk(stream(), iodata()) -> ok | {error, term()}.
-send_chunk({twbs_stream, Conn, Framing}, Data)
+send_chunk(Stream, Data)
 ->
 	case iolist_size(Data) of
 		%% An empty chunk would end the body.
@@ -550,31 +553,42 @@ send_chunk({twbs_stream, Conn, Framing}, Data)
 		Size
 		->
 			twbs_http:count_stream_bytes(Size),
-			case Framing of
-				chunked -> twbs_conn:sock_send(Conn, [integer_to_list(Size, 16), "\r\n", Data, "\r\n"]);
-				close -> twbs_conn:sock_send(Conn, Data)
+			case Stream of
+				{twbs_stream, Conn, Framing} -> twbs_http:write_chunk(Conn, Framing, Data);
+				{twbs_sse, Writer} -> twbs_http:sse_send(Writer, Data)
 			end
 	end
 .
 
 %% A Server-Sent Events response; Producer sends the events with
-%% send_event/2. A client that has gone is only noticed when a send
-%% fails, so a producer that waits a long time between events should send
-%% #{comment => "ping"} now and then.
+%% send_event/2. When nothing has been sent for 15 s, twbs sends a comment
+%% line itself: proxies cut connections that stay quiet, and a client that
+%% has gone is only noticed when a write fails. Once it has, the producer
+%% gets the message {twbs, stopping}, as when the server stops, and should
+%% return. sse/2 takes #{heartbeat => Ms}, or false for no comment lines.
 -spec sse(fun((stream()) -> term())) -> response().
-sse(Producer) when is_function(Producer, 1)
+sse(Producer) -> sse(Producer, #{}).
+
+-spec sse(fun((stream()) -> term()), #{heartbeat => pos_integer() | false}) -> response().
+sse(Producer, Opts) when is_function(Producer, 1), is_map(Opts)
 ->
+	Heartbeat = heartbeat(maps:get(heartbeat, Opts, ?SSE_HEARTBEAT)),
 	Headers = [
 		{"Content-Type", "text/event-stream"},
 		{"Cache-Control", "no-store"},
 		{"X-Accel-Buffering", "no"}],
-	{200, Headers, {stream, Producer}}
+	{200, Headers, {stream, fun (Stream) -> twbs_http:sse_stream(Stream, Producer, Heartbeat) end}}
 .
 
+heartbeat(false) -> false;
+heartbeat(Ms) when is_integer(Ms), Ms > 0 -> Ms;
+heartbeat(_Other) -> error({bad_option, heartbeat}).
+
 %% For a stream producer or a WebSocket callback, in the connection
-%% process: true once the server is stopping. A producer that waits in
-%% receive gets the message {twbs, stopping} instead, and should match it
-%% and return; otherwise the stream is cut off after drain_timeout.
+%% process: true once the server is stopping, or once the client of a
+%% Server-Sent Events stream has gone. A producer that waits in receive
+%% gets the message {twbs, stopping} instead, and should match it and
+%% return; otherwise the stream is cut off after drain_timeout.
 -spec stopping() -> boolean().
 stopping() -> twbs_conn:draining().
 

@@ -62,6 +62,7 @@
 -define(GZIP_CACHE, 33554432).       % bytes of gzipped static files kept; when full it starts over
 -define(CERT_CHECK, 30000).          % ms between looks at the certificate files
 -define(STREAM_BYTES, twbs_stream_bytes).
+-define(SSE_HEARTBEAT, 15000).       % ms an SSE stream may stay quiet before twbs sends a comment line
 -define(UPLOAD_SWEEP, 3600000).      % ms between looks for forgotten upload files
 -define(STALE_UPLOAD, 3600000).      % ms untouched before such a file is forgotten
 -define(STOPPING, {twbs, stopping}). % sent to busy connections when the server stops

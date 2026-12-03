@@ -28,6 +28,8 @@ handle(#{path_info := [<<"stream_crash">>]}) -> {200, [{"Content-Type", "text/pl
 handle(#{path_info := [<<"events">>]}) -> twbs:sse(fun events/1);
 handle(#{path_info := [<<"wait">>]}) -> twbs:sse(fun wait/1);
 handle(#{path_info := [<<"poll">>]}) -> twbs:sse(fun poll/1);
+handle(#{path_info := [<<"quiet">>]}) -> twbs:sse(fun quiet/1, #{heartbeat => 100});
+handle(#{path_info := [<<"quiet_off">>]}) -> twbs:sse(fun quiet/1, #{heartbeat => false});
 handle(Req = #{path_info := [<<"ws">>]}) -> twbs_ws:upgrade(Req, twbs_test_ws, none, #{max_frame => 1000});
 handle(Req = #{path_info := [<<"ws_origin">>]})
 ->
@@ -142,6 +144,22 @@ wait(Stream)
 	receive
 		{twbs, stopping} -> twbs:send_event(Stream, <<"bye">>)
 	after 10000 -> twbs:send_event(Stream, <<"too late">>)
+	end
+.
+
+%% Sends one event, then nothing: twbs's comment lines keep it going, and
+%% tell it when the client has gone. Says how it ended to the test's
+%% twbs_test_sse_watcher, if one is registered.
+quiet(Stream)
+->
+	ok = twbs:send_event(Stream, <<"started">>),
+	Ended = receive
+		{twbs, stopping} -> stopping
+	after 5000 -> timeout
+	end,
+	case whereis(twbs_test_sse_watcher) of
+		undefined -> ok;
+		Watcher -> Watcher ! {sse_ended, Ended}
 	end
 .
 

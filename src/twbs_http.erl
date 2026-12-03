@@ -6,9 +6,14 @@
 
 %% For twbs's other modules.
 -export([count_stream_bytes/1, error_format/1, error_page/2, event_lines/1, http_date/0,
-	http_date/1, parse_http_date/1, send_response/4]).
+	http_date/1, parse_http_date/1, send_response/4, sse_send/2, sse_stream/3, write_chunk/3]).
+
+%% Spawned by sse_stream/3.
+-export([sse_writer/4]).
 
 -include("../include/twbs.hrl").
+
+-define(SSE_PING, <<": ping\n\n">>).
 
 %% ---------------------------------------------------------------------
 %% Responses
@@ -111,6 +116,89 @@ run_stream(Conn, Producer, Framing)
 
 end_stream(Conn, chunked) -> _ = twbs_conn:sock_send(Conn, "0\r\n\r\n"), ok;
 end_stream(_Conn, close) -> ok.
+
+%% One piece of a streamed body: a chunk for HTTP/1.1, the bytes as they
+%% are for HTTP/1.0, whose body ends when the connection closes.
+write_chunk(Conn, chunked, Data)
+->
+	twbs_conn:sock_send(Conn, [integer_to_list(iolist_size(Data), 16), "\r\n", Data, "\r\n"])
+;
+write_chunk(Conn, close, Data) -> twbs_conn:sock_send(Conn, Data).
+
+%% ---------------------------------------------------------------------
+%% Server-Sent Events
+%% ---------------------------------------------------------------------
+
+%% A writer process is the stream's only writer: the producer's events go
+%% through it, and when nothing has been sent for Heartbeat ms it sends a
+%% comment line of its own. Proxies cut connections that stay quiet, and a
+%% client that has gone is only noticed when a write fails; then the
+%% producer, in this process, gets {twbs, stopping} and should return.
+%% With one writer, a comment can't land in the middle of an event.
+sse_stream(Stream, Producer, false) -> Producer(Stream);
+sse_stream({twbs_stream, Conn, Framing}, Producer, Heartbeat)
+->
+	Writer = spawn_link(?MODULE, sse_writer, [Conn, Framing, self(), Heartbeat]),
+	try
+		Producer({twbs_sse, Writer})
+	after
+		stop_writer(Writer)
+	end
+.
+
+sse_send(Writer, Data) -> writer_call(Writer, {send, Data}).
+
+%% Waits for a comment being written to finish, so the end of the body
+%% can't overtake it, and counts the comments for the access log.
+stop_writer(Writer)
+->
+	case writer_call(Writer, stop) of
+		{ok, Bytes} -> count_stream_bytes(Bytes);
+		{error, closed} -> ok
+	end
+.
+
+%% Answered once the writer has done it; {error, closed} if it has gone.
+writer_call(Writer, Request)
+->
+	Ref = monitor(process, Writer),
+	Writer ! {?MODULE, self(), Ref, Request},
+	receive
+		{Ref, Reply}
+		->
+			demonitor(Ref, [flush]),
+			Reply;
+		{'DOWN', Ref, process, Writer, _Reason} -> {error, closed}
+	end
+.
+
+sse_writer(Conn, Framing, Owner, Heartbeat) -> writer(Conn, Framing, Owner, Heartbeat, 0, true).
+
+%% Bytes counts the comment lines sent. Open is false once a write has
+%% failed: the client has gone, so there are no more comment lines.
+writer(Conn, Framing, Owner, Heartbeat, Bytes, Open)
+->
+	receive
+		{?MODULE, From, Ref, {send, Data}}
+		->
+			Result = write_chunk(Conn, Framing, Data),
+			From ! {Ref, Result},
+			writer(Conn, Framing, Owner, Heartbeat, Bytes, Open andalso Result =:= ok);
+		{?MODULE, From, Ref, stop} -> From ! {Ref, {ok, Bytes}}
+	after quiet_time(Heartbeat, Open)
+		->
+			case write_chunk(Conn, Framing, ?SSE_PING) of
+				ok -> writer(Conn, Framing, Owner, Heartbeat, Bytes + byte_size(?SSE_PING), true);
+				{error, _}
+				->
+					Owner ! ?STOPPING,
+					writer(Conn, Framing, Owner, Heartbeat, Bytes, false)
+			end
+	end
+.
+
+quiet_time(Heartbeat, true) -> Heartbeat;
+quiet_time(_Heartbeat, false) -> infinity.
 
 count_stream_bytes(Size)
 ->

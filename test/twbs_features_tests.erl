@@ -42,6 +42,7 @@ features_test_()
 		{"gzip can be turned off", ?_test(with(#{compress => false}, fun no_gzip/0))},
 		{"streamed answers", ?_test(with(#{}, fun streams/0))},
 		{"Server-Sent Events", ?_test(with(#{}, fun events/0))},
+		{"SSE heartbeats, and a gone client noticed", ?_test(with(#{}, fun sse_heartbeat/0))},
 		{"streams told when the server stops", ?_test(stopping_streams())},
 		{"WebSocket frames", ?_test(with(#{}, fun websocket/0))},
 		{"WebSocket errors close the connection", ?_test(with(#{}, fun websocket_errors/0))},
@@ -720,6 +721,36 @@ events()
 	?assertEqual(<<"no-store">>, header("cache-control", Headers)),
 	Expected = <<": hello\n\ndata: plain\n\nid: 7\nevent: updatex\nretry: 500\ndata: a\ndata: b\n\n">>,
 	?assertEqual(Expected, dechunk(Body))
+.
+
+%% /t/quiet sends one event, then waits: twbs sends a comment line every
+%% 100 ms, and once the client has gone the producer hears
+%% {twbs, stopping} while the server keeps running. With heartbeat =>
+%% false nothing more comes.
+sse_heartbeat()
+->
+	register(twbs_test_sse_watcher, self()),
+	try
+		Quiet = open_stream("/t/quiet", <<"data: started">>),
+		_ = read_until(Quiet, <<": ping">>, <<>>),
+		ok = gen_tcp:close(Quiet),
+		?assertEqual(stopping, sse_ended()),
+		?assertMatch({200, _, _}, req("GET", "/healthz")),
+		Off = open_stream("/t/quiet_off", <<"data: started">>),
+		?assertEqual({error, timeout}, gen_tcp:recv(Off, 0, 500)),
+		ok = gen_tcp:close(Off)
+	after
+		unregister(twbs_test_sse_watcher)
+	end,
+	?assertError({bad_option, heartbeat}, twbs:sse(fun erlang:display/1, #{heartbeat => 0}))
+.
+
+sse_ended()
+->
+	receive
+		{sse_ended, How} -> How
+	after 3000 -> still_running
+	end
 .
 
 %% Both kinds of producer end at once when the server stops, well inside
