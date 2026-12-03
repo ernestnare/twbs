@@ -431,9 +431,7 @@ request_ids()
 	%% Errors twbs answers itself carry one too.
 	{404, Missing, _} = req("GET", "/nothing"),
 	?assertMatch(<<_:16/binary>>, header("x-request-id", Missing)),
-	{400, Bad, _} = raw(<<"GET / HTTP/1.1
-
-">>),
+	{400, Bad, _} = raw(<<"GET / HTTP/1.1\r\n\r\n">>),
 	?assertMatch(<<_:16/binary>>, header("x-request-id", Bad))
 .
 
@@ -856,21 +854,35 @@ websocket_handshake()
 	?assertMatch({400, _, _}, req("HEAD", "/t/ws", [{"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="} | Head]))
 .
 
+%% The test stops the server itself; if it fails before that, the server
+%% is stopped anyway, so the tests after it don't all fail too.
 websocket_stop()
 ->
 	{ok, _} = twbs:start(#{port => twbs_test_lib:port(), docroot => twbs_test_lib:tmp_dir(), routes => ?ROUTES}),
-	{101, _, Sock} = ws_open("/t/ws", []),
-	{1, <<"hello">>} = ws_recv(Sock),
-	Stopper = spawn(twbs, stop, []),
-	?assertMatch({8, <<1001:16, _/binary>>}, ws_recv(Sock)),
-	ok = ws_send(Sock, 8, <<1001:16>>),
-	?assertEqual(closed, ws_recv(Sock)),
-	Ref = monitor(process, Stopper),
-	receive
-		{'DOWN', Ref, process, Stopper, _} -> ok
-	after 5000 -> error(stop_timeout)
-	end,
-	?assertEqual(undefined, whereis(twbs))
+	try
+		{101, _, Sock} = ws_open("/t/ws", []),
+		{1, <<"hello">>} = ws_recv(Sock),
+		Stopper = spawn(twbs, stop, []),
+		?assertMatch({8, <<1001:16, _/binary>>}, ws_recv(Sock)),
+		ok = ws_send(Sock, 8, <<1001:16>>),
+		?assertEqual(closed, ws_recv(Sock)),
+		Ref = monitor(process, Stopper),
+		receive
+			{'DOWN', Ref, process, Stopper, _} -> ok
+		after 5000 -> error(stop_timeout)
+		end,
+		?assertEqual(undefined, whereis(twbs))
+	after
+		stop_if_running()
+	end
+.
+
+stop_if_running()
+->
+	case whereis(twbs) of
+		undefined -> ok;
+		_ -> twbs:stop()
+	end
 .
 
 %% ---------------------------------------------------------------------

@@ -254,9 +254,7 @@ ws_open(Path, Headers)
 		{"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="}],
 	ok = send_req(Sock, "GET", Path, Handshake ++ Headers),
 	{ok, Head, Rest} = recv_head(Sock, <<>>),
-	{Status, RespHeaders, _} = parse(<<Head/binary, "
-
-">>),
+	{Status, RespHeaders, _} = parse(<<Head/binary, "\r\n\r\n">>),
 	put({ws_buffer, Sock}, Rest),
 	{Status, RespHeaders, Sock}
 .
