@@ -64,9 +64,11 @@ if grep -q REPLACE_WITH_A_RANDOM_COOKIE "$vmargs"; then
     echo "Replaced the placeholder cookie with a random one"
 fi
 
-# Who may do what in the folder. X keeps the execute bit on programs and
-# folders only.
+# Who may do what in the folder. ACLs go first: a default ACL inherited
+# from the parent folder would give new files its permissions, whatever
+# the umask. X keeps the execute bit on programs and folders only.
 mkdir -p "$root/data" "$root/log"
+if command -v setfacl > /dev/null; then setfacl -R -b "$root"; fi
 chown -R root:twbs "$root"
 chmod -R u=rwX,g=rX,o= "$root"
 chown -R twbs:twbs "$root/data" "$root/log"
@@ -78,9 +80,10 @@ echo "Folder locked down: root full, twbs read (write in data/ and log/), others
 tokens="$root/data/api_tokens"
 if [ ! -e "$tokens" ]; then
     (umask 077; printf '# Bearer tokens for /api, one per line.\n%s\n' "$(random_hex)" > "$tokens")
-    chown twbs:twbs "$tokens"
     echo "Created $tokens with a random API token"
 fi
+chown twbs:twbs "$tokens"
+chmod 600 "$tokens"
 
 if systemctl is-active --quiet twbs; then
     systemctl stop twbs

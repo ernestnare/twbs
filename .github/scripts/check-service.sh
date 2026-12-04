@@ -29,7 +29,7 @@ check() {
     else
         echo "FAIL: $text"
         problems=$((problems + 1))
-        if [ "${GITHUB_ACTIONS:-}" = true ]; then annotate "check-service.sh $mode" "$text"; fi
+        if [ "${GITHUB_ACTIONS:-}" = true ]; then annotate "check-service.sh $step" "$text"; fi
     fi
 }
 
@@ -54,7 +54,7 @@ status() {
     fi
 }
 
-mode="${1:-} ${2:-}"
+step="${1:-} ${2:-}"
 case "${1:-}" in
 installed)
     check "the twbs service is running" systemctl is-active --quiet twbs
@@ -68,8 +68,12 @@ installed)
     check "vm.args has a random cookie, not the placeholder" not grep -q REPLACE_WITH_A_RANDOM_COOKIE "$vmargs"
     mode=$(stat -c '%U:%G %a' "$vmargs")
     check "vm.args is root:twbs 640 (found: $mode)" [ "$mode" = 'root:twbs 640' ]
-    others=$(find "$root" ! -type l -perm /o=rwx | head -n 5)
+    others=$(find "$root" ! -type l -perm /o=rwx -printf '%m %p\n' | head -n 5)
     check "other users have no access to $root (found: $others)" [ -z "$others" ]
+    if command -v getfacl > /dev/null; then
+        acls=$(getfacl -R -s -p "$root" 2> /dev/null | grep '^# file:' | head -n 5)
+        check "no ACLs in $root (found: $acls)" [ -z "$acls" ]
+    fi
     for dir in data log; do
         check "$dir/ belongs to twbs" [ "$(stat -c '%U' "$root/$dir")" = twbs ]
     done
@@ -78,7 +82,8 @@ installed)
     check "twbs can't write to bin/" not sudo -u twbs test -w "$root/bin"
 
     token=$(grep -v '^#' "$root/data/api_tokens" | grep -m 1 .)
-    check "data/api_tokens is twbs 600" [ "$(stat -c '%U %a' "$root/data/api_tokens")" = 'twbs 600' ]
+    tokens_mode=$(stat -c '%U %a' "$root/data/api_tokens")
+    check "data/api_tokens is twbs 600 (found: $tokens_mode)" [ "$tokens_mode" = 'twbs 600' ]
     check "/api/users without a token: 401" [ "$(status /api/users)" = 401 ]
     check "/api/users with a wrong token: 401" [ "$(status /api/users not-the-token)" = 401 ]
     check "/api/users with the token: 200" [ "$(status /api/users "$token")" = 200 ]
