@@ -84,8 +84,18 @@ To deploy, build a release:
 - **Windows, or a machine without Erlang:** use `rebar3 as prod release`,
   which puts ERTS inside the release (`_build/prod/rel/twbs`). On Windows
   the release must carry its own ERTS: the start script takes the release
-  root from where ERTS is. `install-service.ps1` runs it as a Windows
-  service (see below), and `bin\twbs.cmd console` runs it in a werl window.
+  root from where ERTS is. `start.cmd` in the release's folder runs it in
+  a window (see below), and `install-service.ps1` as a Windows service.
+  Not `bin\twbs.cmd console`: it needs `werl.exe`, which OTP 26 and later
+  don't have.
+
+To run a Windows release in a window, double-click `start.cmd` in its
+folder, or run it from a terminal. It runs `start.ps1`, which replaces the
+placeholder cookie with a random one, writes the `erl.ini` that tells
+`erl.exe` where the release is, creates `data\api_tokens` with a random
+token for `/api` unless it exists, and starts the node with an Erlang
+shell. `q().` stops it. If it can't start, the window stays open with the
+error.
 
 The release's `sys.config` comes from `config/sys.config`. Relative paths
 in it (`docroot`, `access_log`, `users_file`, `upload_dir` and the HTTPS
@@ -96,8 +106,9 @@ folder).
 Its `vm.args` comes from `config/vm.args`, which keeps Erlang distribution
 and epmd on loopback and names the node `twbs@127.0.0.1`. **Replace its cookie before running a release**:
 anyone who has the cookie can run any code on the node, as the account the
-service runs as. The value in the repository is a placeholder. For
-example, in PowerShell, in the deployed copy:
+service runs as. The value in the repository is a placeholder.
+`start.cmd` and `install-service.ps1` replace it for you; to do it by
+hand, for example in PowerShell, in the deployed copy:
 
 ```powershell
 $bytes = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
@@ -594,8 +605,9 @@ connections.
 with rebar3 on Ubuntu, Windows and macOS with OTP 27 and 28 for every push
 and pull request. On Linux it also starts the release and checks
 `/healthz`, and it runs a short load test on Ubuntu, for numbers from a
-quiet machine. Another job installs, updates and removes the Windows
-service with the scripts in `scripts/windows`.
+quiet machine. Another job runs a Windows release with `start.cmd`, then
+installs, updates and removes the Windows service with the scripts in
+`scripts/windows`.
 
 ```
 src/          twbs (the API and the server process) and its parts:
@@ -615,7 +627,7 @@ test/         EUnit suites (*_tests), their helpers, and twbs_load (load
 .github/      the CI workflow
 rebar.config  the rebar3 build and release
 config/       sys.config, an example configuration, and vm.args
-scripts/      the Windows service scripts
+scripts/      the Windows scripts: start.cmd and the service scripts
 priv/www/     static files served by default
 _build/       rebar3's build output (not in git)
 ```

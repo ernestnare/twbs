@@ -121,6 +121,36 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Content _build\prod\rel\twbs\releases\start_erl.data
 
+      # start.cmd on a copy of the release, as a double-click runs it: it
+      # sets the cookie, erl.ini and an API token up, and the node answers
+      # and stops cleanly.
+      - name: Run in a window (start.cmd)
+        timeout-minutes: 3
+        run: |
+          $copy = Join-Path $env:RUNNER_TEMP 'started'
+          Copy-Item -Recurse _build\prod\rel\twbs $copy
+          Start-Process cmd -ArgumentList '/c', "`"$copy\start.cmd`" -noshell" -WindowStyle Hidden
+          $answered = $false
+          foreach ($i in 1..60) {
+            try { Invoke-WebRequest http://127.0.0.1:8080/healthz -UseBasicParsing -TimeoutSec 2 | Out-Null; $answered = $true; break }
+            catch { Start-Sleep -Seconds 1 }
+          }
+          if (-not $answered) { throw 'start.cmd: no answer on port 8080' }
+          $vmargs = Get-Content (Join-Path $copy 'releases\*\vm.args')
+          if ($vmargs -match 'REPLACE_WITH_A_RANDOM_COOKIE') { throw 'start.cmd left the placeholder cookie' }
+          $token = Get-Content (Join-Path $copy 'data\api_tokens') | Where-Object { $_ -and -not $_.StartsWith('#') } | Select-Object -First 1
+          $status = (Invoke-WebRequest http://127.0.0.1:8080/api/users -Headers @{Authorization = "Bearer $token"} -UseBasicParsing).StatusCode
+          if ($status -ne 200) { throw "start.cmd: /api/users with the token gave $status" }
+          $cookie = (($vmargs | Where-Object { $_ -match '^-setcookie ' }) -split ' ')[1]
+          $erlcall = Get-ChildItem (Join-Path $copy 'erts-*\bin\erl_call.exe') | Select-Object -First 1
+          & $erlcall.FullName -name twbs@127.0.0.1 -c $cookie -a 'init stop' | Out-Null
+          foreach ($i in 1..30) {
+            if (-not (Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Seconds 1
+          }
+          if (Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue) { throw 'start.cmd: still on port 8080 after init:stop' }
+          'start.cmd ran, answered and stopped'
+
       - name: Install
         run: |
           Copy-Item -Recurse _build\prod\rel\twbs $env:TWBS_ROOT
