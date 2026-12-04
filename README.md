@@ -80,7 +80,8 @@ To deploy, build a release:
 
 - **Linux or macOS:** `rebar3 release` builds one in `_build/default/rel/twbs`
   that uses the machine's own Erlang. Start it with `bin/twbs foreground`,
-  or `bin/twbs daemon` in the background.
+  or `bin/twbs daemon` in the background. On Linux, `install-service.sh`
+  runs it as a systemd service (see below).
 - **Windows, or a machine without Erlang:** use `rebar3 as prod release`,
   which puts ERTS inside the release (`_build/prod/rel/twbs`). On Windows
   the release must carry its own ERTS: the start script takes the release
@@ -107,14 +108,17 @@ Its `vm.args` comes from `config/vm.args`, which keeps Erlang distribution
 and epmd on loopback and names the node `twbs@127.0.0.1`. **Replace its cookie before running a release**:
 anyone who has the cookie can run any code on the node, as the account the
 service runs as. The value in the repository is a placeholder.
-`start.cmd` and `install-service.ps1` replace it for you; to do it by
-hand, for example in PowerShell, in the deployed copy:
+`start.cmd` and the `install-service` scripts replace it for you; to do
+it by hand, for example in PowerShell, in the deployed copy:
 
 ```powershell
 $bytes = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
 $cookie = -join ($bytes | ForEach-Object { $_.ToString("x2") })
 (Get-Content releases\0.4.0\vm.args) -replace 'REPLACE_WITH_A_RANDOM_COOKIE', $cookie | Set-Content releases\0.4.0\vm.args
 ```
+
+The app's metadata lives in `src/twbs.app.src`. rebar3 turns it into
+`twbs.app`, with the module list filled in, under `_build`.
 
 To run it as a Windows service, copy `_build/prod/rel/twbs` to a folder
 only administrators can change, such as `C:\ProgramData\twbs` (not under
@@ -166,8 +170,44 @@ folders in `previous\` back in place of the new ones, and run
 `install-service.ps1`. To add or revoke an API token, edit
 `data\api_tokens` as administrator, then restart the service.
 
-The app's metadata lives in `src/twbs.app.src`. rebar3 turns it into
-`twbs.app`, with the module list filled in, under `_build`.
+### As a Linux service (systemd)
+
+Build the release on Linux, as an ERTS built on Windows doesn't run there.
+`rebar3 as prod release` puts ERTS inside, so the server needs no Erlang
+of its own; a plain `rebar3 release` uses the `erl` on systemd's `PATH`
+(`/usr/bin` for a distribution's Erlang package). Copy the release to a
+folder such as `/opt/twbs`, then:
+
+```bash
+sudo cp -r _build/prod/rel/twbs /opt/twbs
+sudo /opt/twbs/install-service.sh
+```
+
+The script, which every release has in its root folder:
+
+- creates the system user `twbs`, with no login and no home folder;
+- replaces the placeholder cookie with a random one;
+- locks the folder down: root owns it, `twbs` may read it and write only
+  to `data/` and `log/`, other users get nothing;
+- creates `data/api_tokens` with one random token for `/api`, unless the
+  file exists (it doesn't print the token: root can read it in the file);
+- writes `/etc/systemd/system/twbs.service`, which runs
+  `bin/twbs foreground` as `twbs`, restarts it if it dies and starts it at
+  boot. The rest of the system is read-only to it (`ProtectSystem=strict`);
+- starts it and waits for `/healthz`.
+
+It writes what it did to `install.log`. Then `systemctl status twbs`,
+`systemctl restart twbs` and `journalctl -u twbs` work as for any service.
+`uninstall-service.sh` stops and removes the service; the folder and the
+`twbs` user stay (`userdel twbs` removes the user).
+
+To update, stop the service, replace `bin/`, `lib/`, `releases/` and
+`erts-*/` with the new release's, and run the new `install-service.sh`:
+`data/` and `log/` are kept, and the new `vm.args` gets a new random
+cookie. For a port below 1024, such as 80, add
+`AmbientCapabilities=CAP_NET_BIND_SERVICE` to the unit's `[Service]`
+section, or put nginx or Caddy in front (see
+[Behind a reverse proxy](#behind-a-reverse-proxy)).
 
 ## Running it as an application
 
@@ -607,7 +647,9 @@ and pull request. On Linux it also starts the release and checks
 `/healthz`, and it runs a short load test on Ubuntu, for numbers from a
 quiet machine. Another job runs a Windows release with `start.cmd`, then
 installs, updates and removes the Windows service with the scripts in
-`scripts/windows`.
+`scripts/windows`, and a third installs the systemd service on Ubuntu,
+restarts it, kills it to check systemd brings it back, installs it again
+and removes it, with the scripts in `scripts/linux`.
 
 ```
 src/          twbs (the API and the server process) and its parts:
@@ -627,7 +669,7 @@ test/         EUnit suites (*_tests), their helpers, and twbs_load (load
 .github/      the CI workflow
 rebar.config  the rebar3 build and release
 config/       sys.config, an example configuration, and vm.args
-scripts/      the Windows scripts: start.cmd and the service scripts
+scripts/      the service scripts for Linux and Windows, and start.cmd
 priv/www/     static files served by default
 _build/       rebar3's build output (not in git)
 ```

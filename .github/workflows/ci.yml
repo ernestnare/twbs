@@ -75,6 +75,72 @@ jobs:
         if: matrix.os == 'ubuntu-24.04' && matrix.otp == '28'
         run: erl +Q 65536 -noshell -pa _build/test/lib/twbs/ebin -pa _build/test/lib/twbs/test -eval "twbs_load:run(#{seconds => 3, clients => 50, idle => 2000}), halt()"
 
+  # The Linux service scripts on a real systemd service, run as root:
+  # install-service.sh, a restart, a crash systemd must recover from,
+  # install-service.sh again over the installed copy, then
+  # uninstall-service.sh. After each, .github/scripts/check-service.sh
+  # checks the service, its user, folder rights, cookie, API token and data.
+  linux-service:
+    name: Linux service scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TWBS_ROOT: /opt/twbs
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '28'
+          rebar3-version: '3'
+
+      # With ERTS inside: systemd's PATH doesn't have setup-beam's erl.
+      - name: Build the release
+        run: rebar3 as prod release
+
+      - name: Install
+        run: |
+          sudo cp -r _build/prod/rel/twbs "$TWBS_ROOT"
+          sudo "$TWBS_ROOT/install-service.sh"
+          sudo -E .github/scripts/check-service.sh installed remember
+
+      - name: Restart
+        run: |
+          sudo systemctl restart twbs
+          for i in $(seq 1 30); do curl -sf -m 2 -o /dev/null http://127.0.0.1:8080/healthz && break; sleep 1; done
+          sudo -E .github/scripts/check-service.sh installed
+
+      - name: Crash
+        run: |
+          old=$(systemctl show -p MainPID --value twbs)
+          sudo kill -9 "$old"
+          for i in $(seq 1 30); do
+            new=$(systemctl show -p MainPID --value twbs)
+            if [ "$new" != 0 ] && [ "$new" != "$old" ] && curl -sf -m 2 -o /dev/null http://127.0.0.1:8080/healthz; then break; fi
+            sleep 1
+          done
+          echo "main process $old killed, now $new"
+          sudo -E .github/scripts/check-service.sh installed
+
+      - name: Install again
+        run: |
+          sudo "$TWBS_ROOT/install-service.sh"
+          sudo -E .github/scripts/check-service.sh installed
+
+      - name: Uninstall
+        run: |
+          sudo "$TWBS_ROOT/uninstall-service.sh"
+          sudo -E .github/scripts/check-service.sh removed
+
+      - name: Logs
+        if: failure()
+        run: |
+          sudo journalctl -u twbs --no-pager -n 200 || true
+          for file in install.log log/access.log log/erl_crash.dump; do
+            if sudo test -e "$TWBS_ROOT/$file"; then echo "=== $file"; sudo tail -n 200 "$TWBS_ROOT/$file"; fi
+          done
+          cat /etc/systemd/system/twbs.service || true
+
   # The Windows service scripts on a real service, run as administrator as
   # GitHub's Windows runners are: install-service.ps1, update-service.ps1
   # to the same version, to a new one and back, then uninstall-service.ps1.
