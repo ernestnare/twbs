@@ -1572,8 +1572,8 @@ mark(State) -> catch ets:update_element(?CONNS, self(), {2, State}).
 %% ---------------------------------------------------------------------
 
 %% priv/www next to the ebin twbs.beam was loaded from, so it works
-%% whichever directory erl was started in, and in the project, under
-%% rebar3's _build and in a release (lib/twbs-Vsn/priv/www) alike.
+%% whichever directory erl was started in, under rebar3's _build and in a
+%% release (lib/twbs-Vsn/priv/www) alike.
 default_docroot()
 ->
 	case code:which(?MODULE) of

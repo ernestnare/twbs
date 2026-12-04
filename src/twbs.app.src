@@ -1,6 +1,6 @@
 %% Application resource file for twbs, the one place its metadata lives.
-%% rebar3 builds ebin/twbs.app from it with the module list filled in;
-%% twbs_dev:build() does the same for the Emakefile build.
+%% rebar3 builds ebin/twbs.app (under _build) from it, with the module
+%% list filled in.
 %%
 %% env holds the default twbs options (see twbs.erl). docroot is left out
 %% so twbs uses priv/www, and users_file so users_api uses

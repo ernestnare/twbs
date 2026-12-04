@@ -51,8 +51,8 @@ config()
 %% from the release's root folder, not from the folder the node happened
 %% to start in: a Windows service starts in ERTS's bin folder, which is
 %% no place for data or logs (and read-only for LocalService). Run from
-%% the project (erl -pa ebin), they stay relative to the folder erl was
-%% started in.
+%% the project (rebar3 shell), they stay relative to the folder the node
+%% was started in.
 release_root()
 ->
 	Root = code:root_dir(),

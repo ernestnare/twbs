@@ -1,8 +1,9 @@
-# Build, every test suite (fuzz tests included) and Dialyzer, on Linux,
-# Windows and macOS with OTP 27 and 28. The same as running
-#   erl -noshell -pa ebin -pa test -eval "twbs_dev:check()"
-# locally. Dialyzer's PLT takes a few minutes to build, so it is cached per
-# operating system and exact OTP version.
+# Every test suite (fuzz tests included), Dialyzer and a release, with
+# rebar3, on Linux, Windows and macOS with OTP 27 and 28: the same as
+#   rebar3 eunit
+#   rebar3 dialyzer
+# locally. Dialyzer's PLTs take a few minutes to build, so they are cached
+# per operating system and exact OTP version.
 
 name: CI
 
@@ -28,59 +29,27 @@ jobs:
         uses: erlef/setup-beam@v1
         with:
           otp-version: ${{ matrix.otp }}
-          # Off: they make an annotation of every line of EUnit output that looks
-          # like an error, and GitHub keeps only 10 per step; twbs_ci_report
-          # makes better ones.
-          disable_problem_matchers: true
-
-      - name: Dialyzer PLT cache
-        uses: actions/cache@v4
-        with:
-          path: .dialyzer.plt
-          key: plt-${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.beam.outputs.otp-version }}
-
-      # Compiles src/ and test/ with the Emakefile; twbs_dev:check() needs
-      # test/twbs_dev.beam to exist.
-      - name: Build
-        working-directory: home/makefile
-        run: erl -pa ../../ebin -make
-
-      - name: Tests and Dialyzer
-        run: erl -noshell -pa ebin -pa test -eval "twbs_dev:check()"
-
-      # Numbers from a quiet machine, for comparing versions; they never fail
-      # the build.
-      - name: Load test (short)
-        if: matrix.os == 'ubuntu-24.04' && matrix.otp == '28'
-        run: erl +Q 65536 -noshell -pa ebin -pa test -eval "twbs_load:run(#{seconds => 3, clients => 50, idle => 2000}), halt()"
-
-  # The rebar3 packaging: compile, every suite through rebar3, and a release
-  # that starts and answers.
-  rebar3:
-    name: rebar3, ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2022]
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: erlef/setup-beam@v1
-        with:
-          otp-version: '28'
           rebar3-version: '3'
           # Off: they make an annotation of every line of EUnit output that looks
           # like an error, and GitHub keeps only 10 per step; twbs_ci_report
           # makes better ones.
           disable_problem_matchers: true
 
-      - name: Compile
-        run: rebar3 compile
+      # rebar3 keeps OTP's PLT in its global cache and the project's in
+      # _build/default.
+      - name: Dialyzer PLT cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/rebar3/rebar3_*_plt
+            _build/default/rebar3_*_plt
+          key: plt-${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.beam.outputs.otp-version }}
 
       - name: Tests
         run: rebar3 eunit
+
+      - name: Dialyzer
+        run: rebar3 dialyzer
 
       - name: Release
         run: rebar3 release
@@ -98,6 +67,13 @@ jobs:
       - name: Release logs
         if: failure() && runner.os == 'Linux'
         run: tail -n 100 _build/default/rel/twbs/log/* || true
+
+      # Numbers from a quiet machine, for comparing versions; they never fail
+      # the build. rebar3 eunit left the code and the tests compiled in
+      # _build/test.
+      - name: Load test (short)
+        if: matrix.os == 'ubuntu-24.04' && matrix.otp == '28'
+        run: erl +Q 65536 -noshell -pa _build/test/lib/twbs/ebin -pa _build/test/lib/twbs/test -eval "twbs_load:run(#{seconds => 3, clients => 50, idle => 2000}), halt()"
 
   # The Windows service scripts on a real service, run as administrator as
   # GitHub's Windows runners are: install-service.ps1, update-service.ps1

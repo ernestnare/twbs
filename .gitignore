@@ -1,9 +1,5 @@
-# Build output. ebin/twbs.app is written from src/twbs.app.src by
-# twbs_dev:build(), and kept in the repository so a plain erl -make build
-# has it too. rebar3 builds under _build.
-ebin/*.beam
+# rebar3's build output.
 _build/
-test/*.beam
 
 # Private keys and certificates: never commit these.
 certs/*.pem
@@ -12,9 +8,6 @@ certs/*.key
 # Runtime data and logs
 data/
 log/
-
-# Dialyzer's type database (rebuilt with: dialyzer --build_plt ...)
-.dialyzer.plt
 
 # Erlang crash dumps
 erl_crash.dump

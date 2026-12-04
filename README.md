@@ -28,51 +28,47 @@ There's no HTTP/2: put nginx or Caddy in front if you need it (see
 
 ## Requirements
 
-Erlang/OTP 27 or 28. CI tests both on Linux, Windows and macOS. Nothing
-else is needed: rebar3 is optional.
+Erlang/OTP 27 or 28, and [rebar3](https://rebar3.org). CI tests both
+OTP versions on Linux, Windows and macOS.
 
 ## Quick start
 
-Build from the project folder:
+twbs is a rebar3 project. From the project folder:
 
 ```powershell
-cd home/makefile; erl -pa ../../ebin -make; cd ../..
+rebar3 compile
+rebar3 shell
 ```
 
-Start a shell with the compiled code and run the server:
+`rebar3 shell` compiles twbs, starts an Erlang shell, and starts the
+`twbs` application with `config/sys.config` (see
+[Running it as an application](#running-it-as-an-application)). For a
+server of your own instead, start the shell without the application and
+start one from it:
 
 ```powershell
-erl -pa ebin
+rebar3 shell --start-clean
 ```
 
 ```erlang
-1> twbs:start().
-twbs listening on http://127.0.0.1:8080/
-twbs listening on http://[::1]:8080/
+1> twbs:start(#{port => 8099}).
+twbs listening on http://127.0.0.1:8099/
+twbs listening on http://[::1]:8099/
 twbs serving c:/.../priv/www
 {ok,<0.90.0>}
 2> twbs:add_route("/demo", twbs_demo).
 ok
 ```
 
-Open http://localhost:8080/ for the files in `priv/www/`, and
-http://localhost:8080/demo for the example handler. `twbs:stop()` stops
-the server.
+Open http://localhost:8099/ for the files in `priv/www/`, and
+http://localhost:8099/demo for the example handler. `twbs:stop()` stops
+the server; `twbs:start()` with no options uses port 8080.
 
 By default it listens on loopback only. `twbs:start(#{ip => any})` opens it
 to the network.
 
-### With rebar3
+### Using it from another project
 
-twbs is also a standard rebar3 project:
-
-```powershell
-rebar3 compile
-rebar3 eunit
-rebar3 shell
-```
-
-`rebar3 shell` starts the `twbs` application with `config/sys.config`.
 To use twbs from another rebar3 project, add it to that project's
 `rebar.config`:
 
@@ -111,7 +107,8 @@ $cookie = -join ($bytes | ForEach-Object { $_.ToString("x2") })
 
 To run it as a Windows service, copy `_build/prod/rel/twbs` to a folder
 only administrators can change, such as `C:\ProgramData\twbs` (not under
-`_build`: a `rebar3` clean wipes it). Then, from a PowerShell opened with
+`_build`: the next `rebar3 as prod release` replaces it, and `_build` is
+safe to delete). Then, from a PowerShell opened with
 "Run as administrator":
 
 ```powershell
@@ -158,9 +155,8 @@ folders in `previous\` back in place of the new ones, and run
 `install-service.ps1`. To add or revoke an API token, edit
 `data\api_tokens` as administrator, then restart the service.
 
-The app's metadata lives in `src/twbs.app.src`. Both builds turn it into
-`ebin/twbs.app`: rebar3 under `_build`, and `twbs_dev:build()` in the
-project folder.
+The app's metadata lives in `src/twbs.app.src`. rebar3 turns it into
+`twbs.app`, with the module list filled in, under `_build`.
 
 ## Running it as an application
 
@@ -171,7 +167,7 @@ environment: the defaults are in `src/twbs.app.src`, and
 
 ```powershell
 $env:TWBS_API_TOKENS = "pick-a-long-random-token"
-erl -pa ebin -config config/sys -eval "application:ensure_all_started(twbs)"
+rebar3 shell
 ```
 
 Then:
@@ -541,17 +537,21 @@ connections don't count against `max_client_connections`.
 
 ## Development
 
-Tests, a build and a Dialyzer run in one go. The first Dialyzer run builds
-`.dialyzer.plt`, which takes a few minutes:
+Every test suite, then the type check. The first Dialyzer run builds its
+PLTs, which takes a few minutes:
 
 ```powershell
-erl -noshell -pa ebin -pa test -eval "twbs_dev:check()"
+rebar3 eunit
 ```
 
-It exits with 0 only when all three pass. In a shell started with
-`erl -pa ebin -pa test`, use `twbs_dev:build()`, `twbs_dev:test()` and
-`twbs_dev:dialyzer()` one at a time. The tests use ports 8099 and 8499,
-never 8080, so a server you have running is left alone.
+```powershell
+rebar3 dialyzer
+```
+
+The tests use ports 8099 and 8499, never 8080, so a server you have
+running is left alone. Once they finish, `twbs_test_cleanup` removes the
+`twbs_test_*` folders they made in the temp folder. One suite on its own:
+`rebar3 eunit --module=twbs_http_tests`.
 
 `twbs_fuzz_tests` is part of the suite. It sends mutated HTTP requests and
 WebSocket frames to a running server, and feeds mutated form data and
@@ -561,17 +561,23 @@ failure can be repeated. For a longer hunt with another seed:
 
 ```powershell
 $env:TWBS_FUZZ_SEED = "7"; $env:TWBS_FUZZ_RUNS = "5000"
-erl -noshell -pa ebin -pa test -eval "eunit:test(twbs_fuzz_tests), halt()"
+rebar3 eunit --module=twbs_fuzz_tests
 ```
 
 ### Load and soak tests
 
 `twbs_load` measures throughput and latency for each kind of request
 (static files, handlers, gzip, new connections, 404s, WebSockets), and what
-an idle connection costs:
+an idle connection costs. It isn't an EUnit suite, so it runs on the code
+compiled for the tests, in `_build/test` (`rebar3 eunit` leaves it there
+too):
 
 ```powershell
-erl +Q 65536 -noshell -pa ebin -pa test -eval "twbs_load:run(), halt()"
+rebar3 as test compile
+```
+
+```powershell
+erl +Q 65536 -noshell -pa _build/test/lib/twbs/ebin -pa _build/test/lib/twbs/test -eval "twbs_load:run(), halt()"
 ```
 
 `twbs_load:soak(#{minutes => 30})` runs mixed traffic for a long time,
@@ -584,11 +590,12 @@ connections.
 
 ### CI
 
-`.github/workflows/ci.yml` runs the build, every suite and Dialyzer on
-Ubuntu, Windows and macOS with OTP 27 and 28 for every push and pull
-request. It also runs a short load test on Ubuntu, for numbers from a
-quiet machine. A second job builds with rebar3, runs the suites through
-it, and on Linux starts a release and checks `/healthz`.
+`.github/workflows/ci.yml` runs every suite, Dialyzer and a release build
+with rebar3 on Ubuntu, Windows and macOS with OTP 27 and 28 for every push
+and pull request. On Linux it also starts the release and checks
+`/healthz`, and it runs a short load test on Ubuntu, for numbers from a
+quiet machine. Another job installs, updates and removes the Windows
+service with the scripts in `scripts/windows`.
 
 ```
 src/          twbs (the API and the server process) and its parts:
@@ -603,12 +610,12 @@ src/          twbs (the API and the server process) and its parts:
               the OTP application and supervisor (twbs_app, twbs_sup), and
               the examples (users_api, twbs_demo)
 include/      twbs.hrl, the macros twbs's modules share
-test/         EUnit suites (*_tests), their helpers, twbs_dev, and
-              twbs_load (load and soak tests)
+test/         EUnit suites (*_tests), their helpers, and twbs_load (load
+              and soak tests)
 .github/      the CI workflow
-ebin/         compiled code, and twbs.app (written from src/twbs.app.src)
 rebar.config  the rebar3 build and release
-config/       sys.config, an example configuration
-home/makefile the Emakefile
+config/       sys.config, an example configuration, and vm.args
+scripts/      the Windows service scripts
 priv/www/     static files served by default
+_build/       rebar3's build output (not in git)
 ```

@@ -1,11 +1,12 @@
 -module(twbs_load).
 
-%% Load and soak tests for twbs. Not part of twbs_dev:test(): they take a
-%% while, and their numbers depend on the machine.
+%% Load and soak tests for twbs. Not an EUnit suite, so rebar3 eunit leaves
+%% them out: they take a while, and their numbers depend on the machine.
+%% They run on the code compiled for the tests (rebar3 as test compile):
 %%
-%%   erl +Q 65536 -noshell -pa ebin -pa test -eval "twbs_load:run(), halt()"
-%%   erl -noshell -pa ebin -pa test -eval "twbs_load:run(#{clients => 200, seconds => 20}), halt()"
-%%   erl -noshell -pa ebin -pa test -eval "twbs_load:soak(#{minutes => 30}), halt()"
+%%   erl +Q 65536 -noshell -pa _build/test/lib/twbs/ebin -pa _build/test/lib/twbs/test -eval "twbs_load:run(), halt()"
+%%   ... -eval "twbs_load:run(#{clients => 200, seconds => 20}), halt()"
+%%   ... -eval "twbs_load:soak(#{minutes => 30}), halt()"
 %%
 %% run/0,1 starts a server on port 8099 and measures, one scenario after
 %% another: requests per second, latency (50th, 99th and 99.9th

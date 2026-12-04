@@ -12,7 +12,7 @@
 %% the number of runs can be changed from the environment:
 %%
 %%   $env:TWBS_FUZZ_SEED = "7"; $env:TWBS_FUZZ_RUNS = "5000"
-%%   erl -noshell -pa ebin -pa test -eval "eunit:test(twbs_fuzz_tests), halt()"
+%%   rebar3 eunit --module=twbs_fuzz_tests
 
 -include_lib("eunit/include/eunit.hrl").
 
