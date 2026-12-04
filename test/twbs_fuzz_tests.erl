@@ -146,11 +146,19 @@ read_closed(Sock, Acc)
 
 websocket_test_() -> {timeout, 300, ?_test(websocket())}.
 
+%% Every run needs its handshake, and the runs follow each other fast: the
+%% server's side of a run can still be finishing, and counted, when the
+%% next ones connect. On a slow machine 64 of them added up to
+%% max_client_connections' default, and a handshake got 503. The limit
+%% isn't what this tests, so it is max_connections' default here.
 websocket()
 ->
 	seed(websocket),
-	Routes = [{"/t", twbs_test_handler}],
-	{ok, Server} = twbs:start(#{port => twbs_test_lib:port(), docroot => twbs_test_lib:tmp_dir(), routes => Routes}),
+	{ok, Server} = twbs:start(#{
+		port => twbs_test_lib:port(),
+		docroot => twbs_test_lib:tmp_dir(),
+		routes => [{"/t", twbs_test_handler}],
+		limits => #{max_client_connections => 1024}}),
 	ok = twbs_test_lib:capture_logs(),
 	try
 		_ = [websocket_run(Run, mutate(iolist_to_binary(pick(base_frames())))) || Run <- lists:seq(1, runs())],
