@@ -18,11 +18,28 @@ root=${TWBS_ROOT:-/opt/twbs}
 unit=/etc/systemd/system/twbs.service
 problems=0
 
-# check DESCRIPTION COMMAND...: the command must succeed.
+# check DESCRIPTION COMMAND...: the command must succeed. On GitHub
+# Actions a failure is also an error annotation, which anyone can read on
+# the run's page or through GitHub's API; the job logs need a sign-in.
 check() {
     local text=$1
     shift
-    if "$@"; then echo "ok: $text"; else echo "FAIL: $text"; problems=$((problems + 1)); fi
+    if "$@"; then
+        echo "ok: $text"
+    else
+        echo "FAIL: $text"
+        problems=$((problems + 1))
+        if [ "${GITHUB_ACTIONS:-}" = true ]; then annotate "check-service.sh $mode" "$text"; fi
+    fi
+}
+
+# annotate TITLE MESSAGE: a GitHub Actions error annotation; %, CR and LF
+# must be escaped in it.
+annotate() {
+    local message=${2//'%'/'%25'}
+    message=${message//$'\r'/'%0D'}
+    message=${message//$'\n'/'%0A'}
+    echo "::error title=$1::$message"
 }
 not() { ! "$@"; }
 
@@ -37,6 +54,7 @@ status() {
     fi
 }
 
+mode="${1:-} ${2:-}"
 case "${1:-}" in
 installed)
     check "the twbs service is running" systemctl is-active --quiet twbs

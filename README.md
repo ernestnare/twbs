@@ -193,7 +193,9 @@ The script, which every release has in its root folder:
   file exists (it doesn't print the token: root can read it in the file);
 - writes `/etc/systemd/system/twbs.service`, which runs
   `bin/twbs foreground` as `twbs`, restarts it if it dies and starts it at
-  boot. The rest of the system is read-only to it (`ProtectSystem=strict`);
+  boot. The rest of the system is read-only to it (`ProtectSystem=strict`),
+  and what it creates, such as logs and `users.dets`, only `twbs` and root
+  can read (`UMask=0027`);
 - starts it and waits for `/healthz`.
 
 It writes what it did to `install.log`. Then `systemctl status twbs`,

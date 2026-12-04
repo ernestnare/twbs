@@ -22,7 +22,7 @@
 #   - stops the twbs service if it is running, and checks port 8080 is free,
 #   - writes /etc/systemd/system/twbs.service: bin/twbs foreground as twbs,
 #     restarted if it dies, started at boot, with the rest of the system
-#     read-only to it,
+#     read-only to it and what it creates readable by twbs and root only,
 #   - starts it and waits for /healthz.
 # To update, stop the service, replace bin/, lib/, releases/ and erts-*/
 # with the new release's, and run the new install-service.sh: data/ and
@@ -106,6 +106,8 @@ Environment=ERL_CRASH_DUMP=$root/log/erl_crash.dump
 ExecStart=$root/bin/twbs foreground
 Restart=on-failure
 RestartSec=2
+# What it creates (logs, users.dets, uploads) is for twbs and root only.
+UMask=0027
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only

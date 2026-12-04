@@ -132,14 +132,23 @@ jobs:
           sudo "$TWBS_ROOT/uninstall-service.sh"
           sudo -E .github/scripts/check-service.sh removed
 
+      # The ends of install.log and the journal also go into annotations,
+      # which anyone can read; the job logs need a sign-in.
       - name: Logs
         if: failure()
         run: |
+          annotate() {
+            local message=${2//'%'/'%25'}
+            message=${message//$'\r'/'%0D'}
+            echo "::error title=$1::${message//$'\n'/'%0A'}"
+          }
           sudo journalctl -u twbs --no-pager -n 200 || true
           for file in install.log log/access.log log/erl_crash.dump; do
             if sudo test -e "$TWBS_ROOT/$file"; then echo "=== $file"; sudo tail -n 200 "$TWBS_ROOT/$file"; fi
           done
           cat /etc/systemd/system/twbs.service || true
+          if sudo test -e "$TWBS_ROOT/install.log"; then annotate install.log "$(sudo tail -n 20 "$TWBS_ROOT/install.log")"; fi
+          annotate 'journalctl -u twbs' "$(sudo journalctl -u twbs --no-pager -n 20 -o cat 2>&1 || true)"
 
   # The Windows service scripts on a real service, run as administrator as
   # GitHub's Windows runners are: install-service.ps1, update-service.ps1
