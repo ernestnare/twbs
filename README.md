@@ -26,6 +26,9 @@ handler modules you write. It also comes with:
 There's no HTTP/2: put nginx or Caddy in front if you need it (see
 [Behind a reverse proxy](#behind-a-reverse-proxy)).
 
+How it works inside, its processes, the state they share and the path a
+request takes, is in [DESIGN.md](DESIGN.md).
+
 ## Requirements
 
 Erlang/OTP 27 or 28, and [rebar3](https://rebar3.org). CI tests both
@@ -685,6 +688,7 @@ test/         EUnit suites (*_tests), their helpers, and twbs_load (load
               and soak tests)
 .github/      the CI workflow
 rebar.config  the rebar3 build and release
+DESIGN.md     how twbs is built inside
 config/       sys.config, an example configuration, and vm.args
 scripts/      the service scripts for Linux and Windows, and start.cmd
 priv/www/     static files served by default
