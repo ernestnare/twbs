@@ -4,6 +4,12 @@
 #   rebar3 dialyzer
 # locally. Dialyzer's PLTs take a few minutes to build, so they are cached
 # per operating system and exact OTP version.
+#
+# Every action is pinned to a release's commit, with the release in a
+# comment: a tag can be moved to other code, a commit can't. To update one,
+# take the new release's commit from
+#   git ls-remote --tags https://github.com/<owner>/<action>.git
+# (the ^{} line where there is one) and change the hash and the comment.
 
 name: CI
 
@@ -11,6 +17,10 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+
+# CI only reads the repository.
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -23,10 +33,10 @@ jobs:
         os: [ubuntu-24.04, windows-2022, macos-15]
         otp: ['27', '28']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - id: beam
-        uses: erlef/setup-beam@v1
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ matrix.otp }}
           rebar3-version: '3'
@@ -38,7 +48,7 @@ jobs:
       # rebar3 keeps OTP's PLT in its global cache and the project's in
       # _build/default.
       - name: Dialyzer PLT cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/rebar3/rebar3_*_plt
@@ -87,9 +97,9 @@ jobs:
     env:
       TWBS_ROOT: /opt/twbs
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: '28'
           rebar3-version: '3'
@@ -166,9 +176,9 @@ jobs:
     env:
       TWBS_ROOT: C:\ProgramData\twbs
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: '28'
           rebar3-version: '3'
