@@ -1,27 +1,33 @@
 -module(twbs_multipart).
 
-%% multipart/form-data (RFC 7578): what an HTML form with a file input
-%% sends.
-%%
-%%   {ok, Parts} = twbs_multipart:parse(Req)
-%%
-%% Each part is a map:
-%%
-%%   #{name := <<"avatar">>,
-%%     filename => <<"me.png">>,                 only for file inputs
-%%     content_type := <<"image/png">>,          text/plain when not given
-%%     headers := [{<<"content-disposition">>, ...}],
-%%     body := Binary | {file, Path, Size}}
-%%
-%% A body up to max_body arrives in memory and its parts are binaries. A
-%% bigger one (up to max_upload) arrives as the request's body_file; then
-%% every part with a filename is written to a file of its own next to it,
-%% {file, Path, Size}. twbs deletes those files once the handler has
-%% answered, so move (file:rename/2) or read the ones to keep in handle/1.
-%%
-%% Names, filenames and headers are the bytes the client sent: usually
-%% UTF-8, but nothing makes them so. Check before putting them into JSON
-%% or a file name.
+-moduledoc """
+multipart/form-data (RFC 7578): what an HTML form with a file input
+sends.
+
+```erlang
+{ok, Parts} = twbs_multipart:parse(Req)
+```
+
+Each part is a map:
+
+```text
+#{name := <<"avatar">>,
+  filename => <<"me.png">>,                 only for file inputs
+  content_type := <<"image/png">>,          text/plain when not given
+  headers := [{<<"content-disposition">>, ...}],
+  body := Binary | {file, Path, Size}}
+```
+
+A body up to max_body arrives in memory and its parts are binaries. A
+bigger one (up to max_upload) arrives as the request's body_file; then
+every part with a filename is written to a file of its own next to it,
+{file, Path, Size}. twbs deletes those files once the handler has
+answered, so move (`file:rename/2`) or read the ones to keep in `handle/1`.
+
+Names, filenames and headers are the bytes the client sent: usually
+UTF-8, but nothing makes them so. Check before putting them into JSON
+or a file name.
+""".
 
 -export([parse/1, parse/2]).
 
@@ -53,6 +59,10 @@
 	parts = [] :: [part()],
 	count = 0 :: non_neg_integer()}).
 
+-doc """
+The parts of a multipart/form-data request, from its body or its
+body_file; `{error, not_multipart}` for a request that isn't one.
+""".
 -spec parse(twbs:request()) -> {ok, [part()]} | {error, term()}.
 parse(Req = #{headers := Headers})
 ->
@@ -63,8 +73,10 @@ parse(Req = #{headers := Headers})
 	parse(ContentType, Req)
 .
 
-%% The Content-Type header's value given separately, for a body that came
-%% some other way: Source is a request map, or the body itself.
+-doc """
+The Content-Type header's value given separately, for a body that came
+some other way: Source is a request map, or the body itself.
+""".
 -spec parse(binary(), twbs:request() | binary()) -> {ok, [part()]} | {error, term()}.
 parse(ContentType, Source)
 ->

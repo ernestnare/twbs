@@ -1,7 +1,9 @@
 -module(twbs_limits).
 
-%% Rate limits per client, failed logins included.
-%% Part of twbs, not for use on its own; see twbs.erl.
+-moduledoc """
+Rate limits per client, failed logins included.
+Part of twbs, not for use on its own; see `twbs`.
+""".
 
 %% For twbs's other modules.
 -export([auth_blocked/2, count_auth_failure/2, rate_check/2, rate_key/1, sweep/1,
@@ -15,8 +17,10 @@
 %% seconds by the server.
 %% ---------------------------------------------------------------------
 
-%% ok, or {limited, Seconds} once the client has made more than requests
-%% requests in this window (Seconds until the window ends).
+-doc """
+ok, or {limited, Seconds} once the client has made more than requests
+requests in this window (Seconds until the window ends).
+""".
 rate_check(_Client, false) -> ok;
 rate_check(undefined, _Rate) -> ok;
 rate_check(Client, #{requests := Max, per := Per})
@@ -50,9 +54,11 @@ count_auth_failure(Client, #{per := Per})
 	ok
 .
 
-%% Who a counter is for. An IPv6 client usually has a whole /64 to pick
-%% addresses from, so the /64 is counted; an IPv4 address mapped into IPv6
-%% (::ffff:a.b.c.d) counts as that IPv4 address.
+-doc """
+Who a counter is for. An IPv6 client usually has a whole /64 to pick
+addresses from, so the /64 is counted; an IPv4 address mapped into IPv6
+(::ffff:a.b.c.d) counts as that IPv4 address.
+""".
 rate_key({0, 0, 0, 0, 0, 16#ffff, High, Low}) -> {High bsr 8, High band 255, Low bsr 8, Low band 255};
 rate_key({A, B, C, D, _, _, _, _}) -> {A, B, C, D, 0, 0, 0, 0};
 rate_key(Ipv4) -> Ipv4.
@@ -72,7 +78,7 @@ too_many_requests(Client, Wait, Fmt)
 .
 
 
-%% Drops the counters of every window before the current one.
+-doc "Drops the counters of every window before the current one.".
 sweep(Per)
 ->
 	{Current, _Wait} = rate_window(Per),

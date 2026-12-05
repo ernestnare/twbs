@@ -1,51 +1,58 @@
 -module(twbs_validate).
 
-%% Checks a request against its handler's OpenAPI description before twbs
-%% calls the handler. twbs uses it when the validate option is on (the
-%% default) and the handler exports openapi/0.
-%%
-%% What is checked
-%% ---------------
-%%   - path, query and header parameters: required ones must be there, and
-%%     each value must match its schema after the text is turned into the
-%%     schema's type ("42" -> 42 for an integer, "true" -> true, ...)
-%%   - the request body: there if required, a Content-Type the operation
-%%     lists, and for JSON media types the decoded body against its schema
-%%   - multipart/form-data bodies, in memory or in a body_file: the fields
-%%     as an object against the schema. Text fields are turned into the
-%%     type their property wants, as parameters are; a field sent more
-%%     than once is an array when its property is one; a file counts as its
-%%     filename (so {type: string, format: binary} fits it)
-%%
-%% Requests for paths or methods the description doesn't list are passed
-%% through unchecked, so the handler can still answer them (404, 405,
-%% OPTIONS, ...). Cookie parameters are not checked.
-%%
-%% A request that passes reaches the handler with extra keys:
-%%   params => #{<<"id">> => 42, ...}   the checked parameters, converted
-%%   json   => #{<<"name">> => ...}     the decoded body, for JSON bodies
-%%   form   => #{<<"title">> => ...}    the fields, for form data
-%%   parts  => [Part]                   the parts, as twbs_multipart:parse/1
-%%                                      gives them, for form data
-%%
-%% One that fails gets 400 (parameters, missing body, broken JSON or form
-%% data), 415
-%% (Content-Type) or 422 (body doesn't match its schema), with a JSON list
-%% of every problem found:
-%%   {"error": "...", "details": [{"in": "body", "field": "/name", "message": "must be string"}]}
-%%
-%% response/3 checks a handler's answer the same way, for the
-%% validate_responses option: the status must be one the operation lists
-%% (exactly, as 2XX, or as default), and a JSON body must match that
-%% response's schema. twbs only logs what it finds.
-%%
-%% JSON Schema keywords checked: $ref (inside the document), type, enum,
-%% const, properties, required, additionalProperties, minProperties,
-%% maxProperties, items, prefixItems, minItems, maxItems, uniqueItems,
-%% minLength, maxLength, pattern, minimum, maximum, exclusiveMinimum,
-%% exclusiveMaximum, multipleOf, allOf, anyOf, oneOf, not, and format for
-%% email, date-time, date, uuid, ipv4 and ipv6 (other formats are treated as
-%% notes, as JSON Schema allows). patternProperties is ignored.
+-moduledoc """
+Checks a request against its handler's OpenAPI description before twbs
+calls the handler. twbs uses it when the validate option is on (the
+default) and the handler exports `openapi/0`.
+
+## What is checked
+
+- path, query and header parameters: required ones must be there, and
+  each value must match its schema after the text is turned into the
+  schema's type ("42" -> 42 for an integer, "true" -> true, ...)
+- the request body: there if required, a Content-Type the operation
+  lists, and for JSON media types the decoded body against its schema
+- multipart/form-data bodies, in memory or in a body_file: the fields
+  as an object against the schema. Text fields are turned into the
+  type their property wants, as parameters are; a field sent more
+  than once is an array when its property is one; a file counts as its
+  filename (so `{type: string, format: binary}` fits it)
+
+Requests for paths or methods the description doesn't list are passed
+through unchecked, so the handler can still answer them (404, 405,
+OPTIONS, ...). Cookie parameters are not checked.
+
+A request that passes reaches the handler with extra keys:
+
+```text
+params => #{<<"id">> => 42, ...}   the checked parameters, converted
+json   => #{<<"name">> => ...}     the decoded body, for JSON bodies
+form   => #{<<"title">> => ...}    the fields, for form data
+parts  => [Part]                   the parts, as twbs_multipart:parse/1
+                                   gives them, for form data
+```
+
+One that fails gets 400 (parameters, missing body, broken JSON or form
+data), 415 (Content-Type) or 422 (body doesn't match its schema), with a JSON list
+of every problem found:
+
+```json
+{"error": "...", "details": [{"in": "body", "field": "/name", "message": "must be string"}]}
+```
+
+`response/3` checks a handler's answer the same way, for the
+validate_responses option: the status must be one the operation lists
+(exactly, as 2XX, or as default), and a JSON body must match that
+response's schema. twbs only logs what it finds.
+
+JSON Schema keywords checked: $ref (inside the document), type, enum,
+const, properties, required, additionalProperties, minProperties,
+maxProperties, items, prefixItems, minItems, maxItems, uniqueItems,
+minLength, maxLength, pattern, minimum, maximum, exclusiveMinimum,
+exclusiveMaximum, multipleOf, allOf, anyOf, oneOf, not, and format for
+email, date-time, date, uuid, ipv4 and ipv6 (other formats are treated as
+notes, as JSON Schema allows). patternProperties is ignored.
+""".
 
 -export([request/2, response/3, schema/3]).
 
@@ -63,6 +70,11 @@
 %% {reject, Response} to answer with Response instead.
 -type extra() :: #{params => map(), json => term(), form => map(), parts => [twbs_multipart:part()]}.
 
+-doc """
+Checks Req against Module's description: {ok, Extra} with the keys to
+add to the request (params, json, form, parts), or {reject, Response}
+with the 400, 415 or 422 to send instead.
+""".
 -spec request(module(), twbs:request()) -> {ok, extra()} | {reject, twbs:response()}.
 request(Module, Req = #{method := Method, path_info := PathInfo})
 ->
@@ -83,8 +95,10 @@ request(Module, Req = #{method := Method, path_info := PathInfo})
 	end
 .
 
-%% ok, or {mismatch, Problems} when the answer isn't one the description
-%% allows. Streams and WebSockets are not checked.
+-doc """
+ok, or {mismatch, Problems} when the answer isn't one the description
+allows. Streams and WebSockets are not checked.
+""".
 -spec response(module(), twbs:request(), twbs:response()) -> ok | {mismatch, [map()]}.
 response(Module, #{method := Method, path_info := PathInfo}, {Status, Headers, Body})
 ->
@@ -536,10 +550,12 @@ detail(Base, {Field, Message}) -> Base#{field => Field, message => Message}.
 %% JSON Schema
 %% ---------------------------------------------------------------------
 
-%% [{Field, Message}] for every problem; [] when Value matches. Field is a
-%% JSON pointer into Value: <<>> for Value itself, <<"/name">>, <<"/tags/2">>.
-%% An array's items and an object's fields are checked only until there are
-%% ?MAX_PROBLEMS problems, so a long list may be cut short.
+-doc """
+[{Field, Message}] for every problem; [] when Value matches. Field is a
+JSON pointer into Value: <<>> for Value itself, <<"/name">>, <<"/tags/2">>.
+An array's items and an object's fields are checked only until there are
+50 problems, so a long list may be cut short.
+""".
 -spec schema(term(), term(), map()) -> [{binary(), binary()}].
 schema(Schema, Value, Doc) -> [{pointer(Path), Message} || {Path, Message} <- check(Value, Schema, [], Doc)].
 

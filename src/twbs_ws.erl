@@ -1,36 +1,44 @@
 -module(twbs_ws).
 
-%% WebSockets (RFC 6455) for twbs handlers. A handler takes a connection
-%% over by returning what upgrade/3,4 gives it:
-%%
-%%   handle(Req = #{path_info := [<<"chat">>]}) -> twbs_ws:upgrade(Req, chat_ws, []).
-%%
-%% The connection's process then runs the callback module (here chat_ws):
-%%
-%%   init(Arg) -> Result
-%%   handle_frame({text, Binary} | {binary, Binary}, State) -> Result
-%%   handle_info(Message, State) -> Result       every other Erlang message
-%%   terminate(Reason, State)                    optional
-%%
-%% Result is {ok, State}, {reply, Frames, State} or {stop, State}, Frames
-%% one or a list of {text, iodata()} and {binary, iodata()}. Other processes
-%% talk to the client by sending the connection process (self() in init/1)
-%% a message that handle_info/2 turns into a reply.
-%%
-%% Options (upgrade/4)
-%% -------
-%%   max_frame     => 1048576   bytes in one message, fragments together; more closes with 1009.
-%%                              Each fragment counts 64 bytes on top of its payload
-%%   ping_interval => 30000     ms between pings; a client silent for two in a row is dropped
-%%   origins       => same_host   which Origin a browser's handshake may carry:
-%%                    same_host     the page must come from the host it connects to
-%%                    ["https://app.example.com"]   just these
-%%                    any           every one; only for sockets that don't rely on
-%%                                  cookies, as any site could open them as the user
-%%   Clients other than browsers send no Origin and are let in either way.
-%%
-%% Browsers can't add an Authorization header to a WebSocket, so a route
-%% under an auth prefix can only be reached by other clients.
+-moduledoc """
+WebSockets (RFC 6455) for twbs handlers. A handler takes a connection
+over by returning what `upgrade/3,4` gives it:
+
+```erlang
+handle(Req = #{path_info := [<<"chat">>]}) -> twbs_ws:upgrade(Req, chat_ws, []).
+```
+
+The connection's process then runs the callback module (here chat_ws):
+
+```text
+init(Arg) -> Result
+handle_frame({text, Binary} | {binary, Binary}, State) -> Result
+handle_info(Message, State) -> Result       every other Erlang message
+terminate(Reason, State)                    optional
+```
+
+Result is {ok, State}, {reply, Frames, State} or {stop, State}, Frames
+one or a list of {text, iodata()} and {binary, iodata()}. Other processes
+talk to the client by sending the connection process (self() in `init/1`)
+a message that `handle_info/2` turns into a reply.
+
+## Options (upgrade/4)
+
+```text
+max_frame     => 1048576   bytes in one message, fragments together; more closes with 1009.
+                           Each fragment counts 64 bytes on top of its payload
+ping_interval => 30000     ms between pings; a client silent for two in a row is dropped
+origins       => same_host   which Origin a browser's handshake may carry:
+                 same_host     the page must come from the host it connects to
+                 ["https://app.example.com"]   just these
+                 any           every one; only for sockets that don't rely on
+                               cookies, as any site could open them as the user
+Clients other than browsers send no Origin and are let in either way.
+```
+
+Browsers can't add an Authorization header to a WebSocket, so a route
+under an auth prefix can only be reached by other clients.
+""".
 
 -export([upgrade/3, upgrade/4, run/4]).
 
@@ -43,9 +51,13 @@
 	ping_interval => pos_integer(),
 	origins => same_host | any | [iodata()]}.
 
+-doc "Called once the handshake is done, with the Arg given to `upgrade/3,4`.".
 -callback init(Arg :: term()) -> result().
+-doc "A text or binary message from the client, its fragments joined.".
 -callback handle_frame({text | binary, binary()}, State :: term()) -> result().
+-doc "Any other Erlang message to the connection process.".
 -callback handle_info(Message :: term(), State :: term()) -> result().
+-doc "Optional: called when the connection ends, for any reason.".
 -callback terminate(Reason :: term(), State :: term()) -> term().
 -optional_callbacks([terminate/2]).
 
@@ -79,9 +91,16 @@
 %% The handshake, answered by the handler
 %% ---------------------------------------------------------------------
 
+-doc "As `upgrade/4`, with the default options.".
 -spec upgrade(twbs:request(), module(), term()) -> twbs:response().
 upgrade(Req, Module, Arg) -> upgrade(Req, Module, Arg, #{}).
 
+-doc """
+The answer that turns the request into a WebSocket, run by Module with
+Arg (see the options above). A request that isn't a WebSocket
+handshake gets 400, or 426 for a version other than 13, and one from
+an Origin the origins option doesn't allow gets 403.
+""".
 -spec upgrade(twbs:request(), module(), term(), options()) -> twbs:response().
 upgrade(Req, Module, Arg, Opts)
 ->
@@ -162,8 +181,10 @@ key_ok(Key)
 %% The connection, after twbs has sent the 101
 %% ---------------------------------------------------------------------
 
-%% Runs in the connection process until either side closes; returns the
-%% bytes sent, for the access log.
+-doc """
+Runs in the connection process until either side closes; returns the
+bytes sent, for the access log.
+""".
 -spec run({gen_tcp, inet:socket()} | {ssl, ssl:sslsocket()}, module(), term(), options()) -> non_neg_integer().
 run(Conn, Module, Arg, #{max_frame := Max, ping_interval := Interval})
 ->

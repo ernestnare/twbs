@@ -1,34 +1,42 @@
 -module(twbs_session).
 
-%% Sessions kept in a signed cookie: nothing is stored on the server, so
-%% they survive restarts and work across several servers that share the
-%% secret. Turned on with the secret and session options:
-%%
-%%   twbs:start(#{secret => {env, "TWBS_SECRET"}, session => #{max_age => 86400}}).
-%%
-%% In a handler:
-%%
-%%   Session = twbs_session:get(Req),                    % #{} when there is none
-%%   Response = {200, Headers, Body},
-%%   twbs_session:put(Req, Session#{<<"user">> => 42}, Response)
-%%   twbs_session:clear(Req, Response)                   % log out
-%%
-%% The data is a map that json:encode/1 can write, and comes back the way
-%% json:decode/1 reads it: binary keys and text. Anyone holding the cookie
-%% can read it (it is signed, not encrypted), so keep secrets out of it;
-%% they can't change it, as a changed cookie no longer matches its
-%% HMAC-SHA256 signature and counts as no session. A cookie holds about 4
-%% KB, which put/3 checks.
-%%
-%% Options (session => #{...})
-%% -------
-%%   cookie    => auto       __Host-twbs_session over HTTPS (browsers then take
-%%                            it only from this very host, over HTTPS), else
-%%                            twbs_session; or a name of your own
-%%   max_age   => 604800     seconds the session lasts after each put/3
-%%   secure    => auto       true over HTTPS (auto), or always true / false
-%%   same_site => lax        lax | strict | none
-%%   path      => "/"
+-moduledoc """
+Sessions kept in a signed cookie: nothing is stored on the server, so
+they survive restarts and work across several servers that share the
+secret. Turned on with the secret and session options:
+
+```erlang
+twbs:start(#{secret => {env, "TWBS_SECRET"}, session => #{max_age => 86400}}).
+```
+
+In a handler:
+
+```erlang
+Session = twbs_session:get(Req),                    % #{} when there is none
+Response = {200, Headers, Body},
+twbs_session:put(Req, Session#{<<"user">> => 42}, Response)
+twbs_session:clear(Req, Response)                   % log out
+```
+
+The data is a map that `json:encode/1` can write, and comes back the way
+`json:decode/1` reads it: binary keys and text. Anyone holding the cookie
+can read it (it is signed, not encrypted), so keep secrets out of it;
+they can't change it, as a changed cookie no longer matches its
+HMAC-SHA256 signature and counts as no session. A cookie holds about 4
+KB, which `put/3` checks.
+
+## Options (session => #{...})
+
+```text
+cookie    => auto       __Host-twbs_session over HTTPS (browsers then take
+                         it only from this very host, over HTTPS), else
+                         twbs_session; or a name of your own
+max_age   => 604800     seconds the session lasts after each put/3
+secure    => auto       true over HTTPS (auto), or always true / false
+same_site => lax        lax | strict | none
+path      => "/"
+```
+""".
 
 -behaviour(twbs_middleware).
 
@@ -60,10 +68,11 @@
 %% For handlers
 %% ---------------------------------------------------------------------
 
+-doc "The request's session data; `#{}` when it has none.".
 -spec get(twbs:request()) -> map().
 get(Req) -> maps:get(session, Req, #{}).
 
-%% Response with the session set to Data, for max_age seconds from now.
+-doc "Response with the session set to Data, for max_age seconds from now.".
 -spec put(twbs:request(), map(), twbs:response()) -> twbs:response().
 put(Req, Data, {Status, Headers, Body}) when is_map(Data)
 ->
@@ -77,6 +86,7 @@ put(Req, Data, {Status, Headers, Body}) when is_map(Data)
 	end
 .
 
+-doc "Response with the session cookie removed, to log out.".
 -spec clear(twbs:request(), twbs:response()) -> twbs:response().
 clear(Req, {Status, Headers, Body})
 ->
@@ -89,12 +99,14 @@ clear(Req, {Status, Headers, Body})
 %% For twbs
 %% ---------------------------------------------------------------------
 
-%% The middleware step: the session cookie, checked, as Req's session.
+-doc "The middleware step: the session cookie, checked, as Req's session.".
 -spec request(twbs:request(), term()) -> {continue, twbs:request()}.
 request(Req, _Opts) -> {continue, Req#{session => read(Req)}}.
 
-%% Called by twbs at start. The secret is kept here, out of the options
-%% and the connections' state, so it never shows up in a crash report.
+-doc """
+Called by twbs at start. The secret is kept here, out of the options
+and the connections' state, so it never shows up in a crash report.
+""".
 -spec configure(binary() | undefined, options() | false) -> ok.
 configure(undefined, _Session) -> forget();
 configure(Secret, Session)
@@ -107,6 +119,7 @@ configure(Secret, Session)
 	persistent_term:put(?CONFIG, Config)
 .
 
+-doc "Drops the secret and settings that `configure/2` kept.".
 -spec forget() -> ok.
 forget()
 ->
@@ -115,10 +128,14 @@ forget()
 	ok
 .
 
-%% Payload.Signature, where Payload must be base64url (it has no dots).
+-doc "Payload.Signature, where Payload must be base64url (it has no dots).".
 -spec sign(binary()) -> binary().
 sign(Payload) -> <<Payload/binary, ".", (mac(Payload))/binary>>.
 
+-doc """
+{ok, Payload} when Value is a Payload.Signature that `sign/1` made with
+this secret; error otherwise.
+""".
 -spec verify(binary() | undefined) -> {ok, binary()} | error.
 verify(Value) when is_binary(Value)
 ->

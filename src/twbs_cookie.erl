@@ -1,17 +1,21 @@
 -module(twbs_cookie).
 
-%% Cookies for handlers:
-%%
-%%   Theme = twbs_cookie:get(<<"theme">>, Req, <<"light">>),
-%%   {200, [twbs_cookie:set(<<"theme">>, <<"dark">>, #{max_age => 31536000}) | Headers], Body}
-%%   {200, [twbs_cookie:delete(<<"theme">>, #{}) | Headers], Body}
-%%
-%% set/3 starts from safe settings: Path=/, HttpOnly and SameSite=Lax.
-%% Options: path, domain, max_age (seconds), secure (true over HTTPS
-%% only), http_only, same_site (lax | strict | none; none needs secure).
-%% A name must be an HTTP token and a value must not hold spaces, quotes,
-%% commas, semicolons, backslashes or control characters: base64url or
-%% percent-encode anything else.
+-moduledoc """
+Cookies for handlers:
+
+```erlang
+Theme = twbs_cookie:get(<<"theme">>, Req, <<"light">>),
+{200, [twbs_cookie:set(<<"theme">>, <<"dark">>, #{max_age => 31536000}) | Headers], Body}
+{200, [twbs_cookie:delete(<<"theme">>, #{}) | Headers], Body}
+```
+
+`set/3` starts from safe settings: Path=/, HttpOnly and SameSite=Lax.
+Options: path, domain, max_age (seconds), secure (true over HTTPS
+only), http_only, same_site (lax | strict | none; none needs secure).
+A name must be an HTTP token and a value must not hold spaces, quotes,
+commas, semicolons, backslashes or control characters: base64url or
+percent-encode anything else.
+""".
 
 -export([parse/1, get/2, get/3, set/3, delete/2]).
 
@@ -25,8 +29,10 @@
 	http_only => boolean(),
 	same_site => lax | strict | none}.
 
-%% Every cookie the request sent, as #{Name => Value}. Of two with the same
-%% name the first counts, as browsers send the most specific path first.
+-doc """
+Every cookie the request sent, as #{Name => Value}. Of two with the same
+name the first counts, as browsers send the most specific path first.
+""".
 -spec parse(twbs:request() | [{binary(), binary()}]) -> #{binary() => binary()}.
 parse(#{headers := Headers}) -> parse(Headers);
 parse(Headers) when is_list(Headers)
@@ -57,13 +63,15 @@ unquote(<<"\"", Rest/binary>>) when byte_size(Rest) > 0, binary_part(Rest, byte_
 ;
 unquote(Value) -> Value.
 
+-doc "The value of the cookie Name in the request, or undefined.".
 -spec get(binary(), twbs:request()) -> binary() | undefined.
 get(Name, Req) -> get(Name, Req, undefined).
 
+-doc "The value of the cookie Name in the request, or Default.".
 -spec get(binary(), twbs:request(), Default) -> binary() | Default.
 get(Name, Req, Default) -> maps:get(iolist_to_binary(Name), parse(Req), Default).
 
-%% A Set-Cookie header for a handler's answer.
+-doc "A Set-Cookie header for a handler's answer.".
 -spec set(iodata(), iodata(), options()) -> {string(), binary()}.
 set(Name0, Value0, Opts)
 ->
@@ -75,8 +83,10 @@ set(Name0, Value0, Opts)
 	{"Set-Cookie", iolist_to_binary([Name, "=", Value, attributes(Settings)])}
 .
 
-%% Tells the browser to forget the cookie; path and domain must be the
-%% ones it was set with.
+-doc """
+Tells the browser to forget the cookie; path and domain must be the
+ones it was set with.
+""".
 -spec delete(iodata(), options()) -> {string(), binary()}.
 delete(Name, Opts) -> set(Name, <<>>, maps:merge(Opts, #{max_age => 0})).
 

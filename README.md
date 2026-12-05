@@ -617,6 +617,21 @@ $env:TWBS_FUZZ_SEED = "7"; $env:TWBS_FUZZ_RUNS = "5000"
 rebar3 eunit --module=twbs_fuzz_tests
 ```
 
+### Documentation
+
+HTML documentation of every module, with this README as its first page:
+
+```powershell
+rebar3 ex_doc
+```
+
+Then open `doc/index.html`. It is built from the `-moduledoc` and `-doc`
+attributes in `src/`, in Markdown, so a module's documentation is the text
+at its top and a function's is the text above its `-spec`. The first run
+fetches the `rebar3_ex_doc` plugin from Hex; it brings ExDoc with it, so
+Elixir isn't needed. The sidebar groups the modules (see `ex_doc` in
+`rebar.config`), with the internals last.
+
 ### Load and soak tests
 
 `twbs_load` measures throughput and latency for each kind of request
@@ -646,8 +661,8 @@ connections.
 `.github/workflows/ci.yml` runs every suite, Dialyzer and a release build
 with rebar3 on Ubuntu, Windows and macOS with OTP 27 and 28 for every push
 and pull request. On Linux it also starts the release and checks
-`/healthz`, and it runs a short load test on Ubuntu, for numbers from a
-quiet machine. Another job runs a Windows release with `start.cmd`, then
+`/healthz`, and on Ubuntu with OTP 28 it runs a short load test, for
+numbers from a quiet machine, and builds the documentation. Another job runs a Windows release with `start.cmd`, then
 installs, updates and removes the Windows service with the scripts in
 `scripts/windows`, and a third installs the systemd service on Ubuntu,
 restarts it, kills it to check systemd brings it back, installs it again
@@ -674,4 +689,5 @@ config/       sys.config, an example configuration, and vm.args
 scripts/      the service scripts for Linux and Windows, and start.cmd
 priv/www/     static files served by default
 _build/       rebar3's build output (not in git)
+doc/          the HTML documentation, from rebar3 ex_doc (not in git)
 ```

@@ -1,7 +1,9 @@
 -module(twbs_cors).
 
-%% CORS: preflight answers and the Access-Control headers.
-%% Part of twbs, not for use on its own; see twbs.erl.
+-moduledoc """
+CORS: preflight answers and the Access-Control headers.
+Part of twbs, not for use on its own; see `twbs`.
+""".
 
 %% For twbs's other modules.
 -export([add_cors/3, is_preflight/2, preflight_response/2]).

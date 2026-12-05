@@ -1,7 +1,9 @@
 -module(twbs_auth).
 
-%% Bearer-token auth for the paths under an auth prefix.
-%% Part of twbs, not for use on its own; see twbs.erl.
+-moduledoc """
+Bearer-token auth for the paths under an auth prefix.
+Part of twbs, not for use on its own; see `twbs`.
+""".
 
 %% For twbs's other modules.
 -export([authorized/3, check_auth/4]).
@@ -12,9 +14,11 @@
 %% Auth: bearer tokens for the paths under an auth prefix
 %% ---------------------------------------------------------------------
 
-%% ok, or the answer for a request that may not go on: 401 without one of
-%% the tokens, 429 (even with a good token) for a client that has already
-%% failed auth_failures times in this rate window.
+-doc """
+ok, or the answer for a request that may not go on: 401 without one of
+the tokens, 429 (even with a good token) for a client that has already
+failed auth_failures times in this rate window.
+""".
 check_auth(Req = #{headers := Headers}, Segments, #{auth := Auth, rate_limit := Rate}, Fmt)
 ->
 	case authorized(Segments, Headers, Auth) of
@@ -33,9 +37,11 @@ check_auth(Req = #{headers := Headers}, Segments, #{auth := Auth, rate_limit := 
 	end
 .
 
-%% open when no auth prefix covers the path; otherwise granted or denied by
-%% the tokens of the longest prefix that does (prefixes may have :name
-%% segments, as routes do).
+-doc """
+open when no auth prefix covers the path; otherwise granted or denied by
+the tokens of the longest prefix that does (prefixes may have :name
+segments, as routes do).
+""".
 authorized(_Segments, _Headers, []) -> open;
 authorized(Segments, Headers, Auth)
 ->

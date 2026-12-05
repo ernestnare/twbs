@@ -1,28 +1,34 @@
 -module(twbs_events).
 
-%% Events from twbs for monitoring, shaped like the telemetry library's, so
-%% a handler written for one fits the other:
-%%
-%%   twbs_events:attach(my_logger, [[twbs, request, stop]], fun my_mod:handle_event/4, #{}).
-%%
-%%   handle_event([twbs, request, stop], #{duration := D}, #{status := S}, _Config) -> ...
-%%
-%% A handler runs in the process that emits the event (usually a
-%% connection's), so it should be quick. One that crashes is detached and
-%% the crash logged, so it can't break requests.
-%%
-%% Events
-%% ------
-%%   [twbs, request, start]       #{system_time, monotonic_time}
-%%                                #{method, path, scheme, client, request_id}
-%%   [twbs, request, stop]        #{duration, response_bytes}  (duration in native units)
-%%                                #{method, path, scheme, client, request_id, status}
-%%   [twbs, handler, exception]   #{}  #{module, kind, reason, stacktrace}
-%%   [twbs, handler, timeout]     #{timeout}  #{module}
-%%   [twbs, request, rate_limited]  #{}  #{client}
-%%   [twbs, connection, refused]  #{}  #{reason => max_connections | max_client_connections}
-%%
-%% Durations convert with erlang:convert_time_unit(D, native, millisecond).
+-moduledoc """
+Events from twbs for monitoring, shaped like the telemetry library's, so
+a handler written for one fits the other:
+
+```erlang
+twbs_events:attach(my_logger, [[twbs, request, stop]], fun my_mod:handle_event/4, #{}).
+
+handle_event([twbs, request, stop], #{duration := D}, #{status := S}, _Config) -> ...
+```
+
+A handler runs in the process that emits the event (usually a
+connection's), so it should be quick. One that crashes is detached and
+the crash logged, so it can't break requests.
+
+## Events
+
+```text
+[twbs, request, start]       #{system_time, monotonic_time}
+                             #{method, path, scheme, client, request_id}
+[twbs, request, stop]        #{duration, response_bytes}  (duration in native units)
+                             #{method, path, scheme, client, request_id, status}
+[twbs, handler, exception]   #{}  #{module, kind, reason, stacktrace}
+[twbs, handler, timeout]     #{timeout}  #{module}
+[twbs, request, rate_limited]  #{}  #{client}
+[twbs, connection, refused]  #{}  #{reason => max_connections | max_client_connections}
+```
+
+Durations convert with `erlang:convert_time_unit(D, native, millisecond)`.
+""".
 
 -export([attach/4, detach/1, handlers/0, execute/3]).
 
@@ -35,8 +41,10 @@
 -define(IDS, {?MODULE, ids}).
 -define(LOG, #{domain => [twbs]}).
 
-%% Attaches Handler to every event in Events under Id; one Id can be
-%% attached only once.
+-doc """
+Attaches Handler to every event in Events under Id; one Id can be
+attached only once.
+""".
 -spec attach(term(), [event()], handler(), term()) -> ok | {error, already_exists}.
 attach(Id, Events, Handler, Config) when is_function(Handler, 4), is_list(Events)
 ->
@@ -51,6 +59,7 @@ attach(Id, Events, Handler, Config) when is_function(Handler, 4), is_list(Events
 	end
 .
 
+-doc "Detaches the handler attached under Id; `{error, not_found}` when there is none.".
 -spec detach(term()) -> ok | {error, not_found}.
 detach(Id)
 ->
@@ -65,10 +74,14 @@ detach(Id)
 	end
 .
 
-%% [{Id, Events}] for every attached handler.
+-doc "[{Id, Events}] for every attached handler.".
 -spec handlers() -> [{term(), [event()]}].
 handlers() -> maps:to_list(persistent_term:get(?IDS, #{})).
 
+-doc """
+Runs every handler attached to Event, in the calling process. twbs
+emits its events with it.
+""".
 -spec execute(event(), map(), map()) -> ok.
 execute(Event, Measurements, Metadata)
 ->

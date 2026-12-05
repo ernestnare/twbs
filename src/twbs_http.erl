@@ -1,8 +1,10 @@
 -module(twbs_http).
 
-%% Responses: error pages, writing a response to the socket (whole,
-%% from a file, or streamed), reason phrases and dates.
-%% Part of twbs, not for use on its own; see twbs.erl.
+-moduledoc """
+Responses: error pages, writing a response to the socket (whole,
+from a file, or streamed), reason phrases and dates.
+Part of twbs, not for use on its own; see `twbs`.
+""".
 
 %% For twbs's other modules.
 -export([count_stream_bytes/1, error_format/1, error_page/2, event_lines/1, http_date/0,
@@ -19,8 +21,10 @@
 %% Responses
 %% ---------------------------------------------------------------------
 
-%% Errors twbs answers itself: JSON for clients that send or ask for
-%% JSON, an HTML page for everyone else (browsers, plain curl).
+-doc """
+Errors twbs answers itself: JSON for clients that send or ask for
+JSON, an HTML page for everyone else (browsers, plain curl).
+""".
 error_page(Status, json)
 ->
 	Body = iolist_to_binary(json:encode(#{status => Status, error => list_to_binary(reason(Status))})),
@@ -47,9 +51,11 @@ error_format(Headers)
 
 mentions_json(Value) -> binary:match(Value, <<"json">>) =/= nomatch.
 
-%% Returns how many body bytes were sent, for the access log. Body is a
-%% binary, {file, File, Offset, Length} for part of a file, or {stream,
-%% Producer, Framing} for a handler's streamed body.
+-doc """
+Returns how many body bytes were sent, for the access log. Body is a
+binary, {file, File, Offset, Length} for part of a file, or {stream,
+Producer, Framing} for a handler's streamed body.
+""".
 send_response(Conn, Method, {Status, Headers, Body}, KeepAlive)
 ->
 	Connection = case {Body, KeepAlive} of
@@ -117,8 +123,10 @@ run_stream(Conn, Producer, Framing)
 end_stream(Conn, chunked) -> _ = twbs_conn:sock_send(Conn, "0\r\n\r\n"), ok;
 end_stream(_Conn, close) -> ok.
 
-%% One piece of a streamed body: a chunk for HTTP/1.1, the bytes as they
-%% are for HTTP/1.0, whose body ends when the connection closes.
+-doc """
+One piece of a streamed body: a chunk for HTTP/1.1, the bytes as they
+are for HTTP/1.0, whose body ends when the connection closes.
+""".
 write_chunk(Conn, chunked, Data)
 ->
 	twbs_conn:sock_send(Conn, [integer_to_list(iolist_size(Data), 16), "\r\n", Data, "\r\n"])
@@ -129,12 +137,14 @@ write_chunk(Conn, close, Data) -> twbs_conn:sock_send(Conn, Data).
 %% Server-Sent Events
 %% ---------------------------------------------------------------------
 
-%% A writer process is the stream's only writer: the producer's events go
-%% through it, and when nothing has been sent for Heartbeat ms it sends a
-%% comment line of its own. Proxies cut connections that stay quiet, and a
-%% client that has gone is only noticed when a write fails; then the
-%% producer, in this process, gets {twbs, stopping} and should return.
-%% With one writer, a comment can't land in the middle of an event.
+-doc """
+A writer process is the stream's only writer: the producer's events go
+through it, and when nothing has been sent for Heartbeat ms it sends a
+comment line of its own. Proxies cut connections that stay quiet, and a
+client that has gone is only noticed when a write fails; then the
+producer, in this process, gets {twbs, stopping} and should return.
+With one writer, a comment can't land in the middle of an event.
+""".
 sse_stream(Stream, Producer, false) -> Producer(Stream);
 sse_stream({twbs_stream, Conn, Framing}, Producer, Heartbeat)
 ->
@@ -208,8 +218,10 @@ count_stream_bytes(Size)
 	end
 .
 
-%% id, event and retry, then the data one line each; a field's own line
-%% breaks would end it early, so they are dropped from all but data.
+-doc """
+id, event and retry, then the data one line each; a field's own line
+breaks would end it early, so they are dropped from all but data.
+""".
 event_lines(Event)
 ->
 	Fields = [{Name, maps:get(Key, Event)} || {Key, Name} <- [{id, "id"}, {event, "event"}], maps:is_key(Key, Event)],
@@ -295,8 +307,10 @@ reason(504) -> "Gateway Timeout";
 %% The reason text is optional in HTTP/1.1; an empty one is valid.
 reason(_) -> "".
 
-%% Every response carries the time it was made (RFC 9110, 6.6.1), in the
-%% form "Tue, 01 Dec 2026 19:12:10 GMT".
+-doc """
+Every response carries the time it was made (RFC 9110, 6.6.1), in the
+form "Tue, 01 Dec 2026 19:12:10 GMT".
+""".
 http_date() -> http_date(erlang:system_time(second)).
 
 http_date(Posix)
@@ -311,7 +325,9 @@ day_name(N) -> element(N, {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}).
 
 month_name(N) -> element(N, {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}).
 
-%% "Tue, 01 Dec 2026 19:12:10 GMT" -> {ok, Posix}; error for anything else.
+-doc """
+"Tue, 01 Dec 2026 19:12:10 GMT" -> {ok, Posix}; error for anything else.
+""".
 parse_http_date(<<_WeekDay:3/binary, ", ", Day:11/binary, " ", Clock:8/binary, " GMT">>)
 ->
 	try

@@ -1,16 +1,20 @@
 -module(twbs_app).
 
-%% OTP application for twbs: starts twbs_sup (users_api + the server)
-%% with the options found in the twbs application environment.
-%%
-%%   application:ensure_all_started(twbs).
-%%   application:stop(twbs).
-%%
-%% Defaults are in src/twbs.app.src. Override them with a config file
-%% (erl -config config/sys), on the command line (erl -twbs port 8099), or
-%% with application:set_env(twbs, port, 8099) before starting. The keys
-%% are the twbs options (all of them, see ?KEYS below and twbs.erl) and
-%% users_file.
+-moduledoc """
+OTP application for twbs: starts twbs_sup (users_api + the server)
+with the options found in the twbs application environment.
+
+```erlang
+application:ensure_all_started(twbs).
+application:stop(twbs).
+```
+
+Defaults are in src/twbs.app.src. Override them with a config file
+(erl -config config/sys), on the command line (erl -twbs port 8099), or
+with `application:set_env(twbs, port, 8099)` before starting. The keys
+are the twbs options (all of them, see `twbs`) and
+users_file.
+""".
 
 -behaviour(application).
 
@@ -25,15 +29,19 @@
 	rate_limit, compress, health, metrics, validate_responses, upload_dir, acceptors, middleware,
 	secret, session, csrf, log_format, cache_control, hosts, users_file]).
 
+-doc false.
 -spec start(application:start_type(), term()) -> {ok, pid()} | {error, term()}.
 start(_Type, _Args) -> twbs_sup:start_link(config()).
 
+-doc false.
 -spec stop(term()) -> ok.
 stop(_State) -> ok.
 
-%% Applies the application environment as it is now to the running
-%% server (twbs:reconfigure/1), e.g. after a release upgrade changed
-%% sys.config or after application:set_env/3. users_file needs a restart.
+-doc """
+Applies the application environment as it is now to the running
+server (`twbs:reconfigure/1`), e.g. after a release upgrade changed
+sys.config or after `application:set_env/3`. users_file needs a restart.
+""".
 -spec reload() -> ok | {error, term()}.
 reload() -> twbs:reconfigure(maps:remove(users_file, config())).
 
@@ -62,6 +70,7 @@ release_root()
 	end
 .
 
+-doc false.
 -spec anchor_paths(map(), file:filename_all()) -> map().
 anchor_paths(Env, Root) -> maps:from_list([{Key, anchor(Key, Value, Root)} || {Key, Value} <- maps:to_list(Env)]).
 

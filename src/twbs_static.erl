@@ -1,7 +1,9 @@
 -module(twbs_static).
 
-%% Static files, and gzip for them and for handler answers.
-%% Part of twbs, not for use on its own; see twbs.erl.
+-moduledoc """
+Static files, and gzip for them and for handler answers.
+Part of twbs, not for use on its own; see `twbs`.
+""".
 
 %% For twbs's other modules.
 -export([compress/3, method_not_allowed/1, serve_static/5]).
@@ -381,9 +383,11 @@ compressible("application/wasm" ++ _) -> true;
 compressible("application/manifest+json" ++ _) -> true;
 compressible(_Type) -> false.
 
-%% A handler's answer of ?GZIP_MIN bytes or more in a text type is gzipped
-%% for clients that accept it, unless the handler encoded it itself. A
-%% strong ETag becomes weak: the bytes sent differ from the handler's.
+-doc """
+A handler's answer of 1 KB or more in a text type is gzipped
+for clients that accept it, unless the handler encoded it itself. A
+strong ETag becomes weak: the bytes sent differ from the handler's.
+""".
 compress(Response = {Status, RespHeaders, Body}, Headers, true)
 	when is_binary(Body), byte_size(Body) >= ?GZIP_MIN, Status =/= 206
 ->

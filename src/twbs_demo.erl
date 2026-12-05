@@ -1,18 +1,25 @@
 -module(twbs_demo).
 
-%% Example dynamic handler for twbs.
-%%
-%%   twbs:start().
-%%   twbs:add_route("/demo", twbs_demo).
-%%
-%%   GET  /demo              form asking for your name
-%%   GET  /demo?name=Ada     greeting, name from the query string
-%%   POST /demo              greeting, name from the posted form
-%%   GET  /demo/hello/Ada    greeting, name from the path
-%%   GET  /demo/time         the server's time as JSON
+-moduledoc """
+Example dynamic handler for twbs.
+
+```erlang
+twbs:start().
+twbs:add_route("/demo", twbs_demo).
+```
+
+```text
+GET  /demo              form asking for your name
+GET  /demo?name=Ada     greeting, name from the query string
+POST /demo              greeting, name from the posted form
+GET  /demo/hello/Ada    greeting, name from the path
+GET  /demo/time         the server's time as JSON
+```
+""".
 
 -export([handle/1]).
 
+-doc "The handler: answers the requests listed above.".
 -spec handle(twbs:request()) -> twbs:response().
 handle(#{method := 'GET', path_info := [], query := Query})
 ->

@@ -1,8 +1,10 @@
 -module(twbs_openapi).
 
-%% /openapi.json and /docs: the OpenAPI description built from the
-%% routed handlers, and Swagger UI for it.
-%% Part of twbs, not for use on its own; see twbs.erl.
+-moduledoc """
+/openapi.json and /docs: the OpenAPI description built from the
+routed handlers, and Swagger UI for it.
+Part of twbs, not for use on its own; see `twbs`.
+""".
 
 %% For twbs's other modules.
 -export([builtin/2, serve_builtin/4]).
@@ -13,9 +15,11 @@
 %% OpenAPI: /openapi.json and /docs come before routes and static files
 %% ---------------------------------------------------------------------
 
-%% These come before routes, so a handler routed at one of them is never
-%% reached while it is on. /healthz comes before the rate limit and auth;
-%% the others come after auth, so an auth prefix covers them too.
+-doc """
+These come before routes, so a handler routed at one of them is never
+reached while it is on. /healthz comes before the rate limit and auth;
+the others come after auth, so an auth prefix covers them too.
+""".
 builtin([<<"healthz">>], #{health := true}) -> {ok, health};
 builtin([<<"metrics">>], #{metrics := true}) -> {ok, metrics};
 builtin([<<"openapi.json">>], #{openapi := Info}) when Info =/= false -> {ok, spec};

@@ -1,17 +1,21 @@
 -module(twbs_metrics).
 
-%% Request metrics for twbs, served at /metrics in Prometheus' text format
-%% when the metrics option is on. The counts come from twbs_events (this
-%% module is an ordinary handler of them) and are lock-free (counters),
-%% so they cost every request almost nothing.
-%%
-%%   twbs_requests_total{class="2xx"}       requests answered, by status class
-%%   twbs_request_duration_seconds_sum       time spent answering them
-%%   twbs_request_duration_seconds_count
-%%   twbs_response_bytes_total               body bytes sent
-%%   twbs_rate_limited_total                 requests answered 429
-%%   twbs_handler_timeouts_total             handlers stopped after handler_timeout
-%%   twbs_open_connections                   connections open right now
+-moduledoc """
+Request metrics for twbs, served at /metrics in Prometheus' text format
+when the metrics option is on. The counts come from twbs_events (this
+module is an ordinary handler of them) and are lock-free (counters),
+so they cost every request almost nothing.
+
+```text
+twbs_requests_total{class="2xx"}       requests answered, by status class
+twbs_request_duration_seconds_sum       time spent answering them
+twbs_request_duration_seconds_count
+twbs_response_bytes_total               body bytes sent
+twbs_rate_limited_total                 requests answered 429
+twbs_handler_timeouts_total             handlers stopped after handler_timeout
+twbs_open_connections                   connections open right now
+```
+""".
 
 -export([init/0, handle_event/4, render/1]).
 
@@ -32,9 +36,11 @@
 
 -define(EVENTS, [[twbs, request, stop], [twbs, request, rate_limited], [twbs, handler, timeout]]).
 
-%% The counters are made, and the handler attached, once per VM and kept
-%% across server restarts, so counts don't jump back to zero (what
-%% Prometheus expects of a counter while the VM runs).
+-doc """
+The counters are made, and the handler attached, once per VM and kept
+across server restarts, so counts don't jump back to zero (what
+Prometheus expects of a counter while the VM runs).
+""".
 -spec init() -> ok.
 init()
 ->
@@ -46,6 +52,7 @@ init()
 	ok
 .
 
+-doc "The `twbs_events` handler that counts.".
 -spec handle_event(twbs_events:event(), map(), map(), counters:counters_ref()) -> ok.
 handle_event([twbs, request, stop], #{duration := Duration, response_bytes := Bytes}, #{status := Status}, Ref)
 ->
@@ -57,7 +64,7 @@ handle_event([twbs, request, stop], #{duration := Duration, response_bytes := By
 handle_event([twbs, request, rate_limited], _Measurements, _Meta, Ref) -> counters:add(Ref, ?RATE_LIMITED, 1);
 handle_event([twbs, handler, timeout], _Measurements, _Meta, Ref) -> counters:add(Ref, ?HANDLER_TIMEOUTS, 1).
 
-%% The text format: https://prometheus.io/docs/instrumenting/exposition_formats/
+-doc "In Prometheus' [text format](https://prometheus.io/docs/instrumenting/exposition_formats/).".
 -spec render(non_neg_integer()) -> iodata().
 render(OpenConnections)
 ->

@@ -1,9 +1,11 @@
 -module(twbs_conn).
 
-%% A connection's process: TLS handshake, then requests one after
-%% another (keep-alive), reading each, finding its client behind trusted
-%% proxies, and sending the answer.
-%% Part of twbs, not for use on its own; see twbs.erl.
+-moduledoc """
+A connection's process: TLS handshake, then requests one after
+another (keep-alive), reading each, finding its client behind trusted
+proxies, and sending the answer.
+Part of twbs, not for use on its own; see `twbs`.
+""".
 
 %% For twbs's other modules.
 -export([accept/2, connection/2, context/1, deadline/1, draining/0, header/2, header_key/1, linger_close/1,
@@ -16,8 +18,10 @@
 
 -include("../include/twbs.hrl").
 
-%% A connection's own process. It waits until the acceptor has handed it
-%% the socket, and takes itself off the list of open connections when done.
+-doc """
+A connection's own process. It waits until the acceptor has handed it
+the socket, and takes itself off the list of open connections when done.
+""".
 connection(Conn = {_Transport, Sock}, Key)
 ->
 	receive
@@ -69,9 +73,11 @@ ready(Conn, Key)
 	end
 .
 
-%% A connection is {gen_tcp, Socket} or {ssl, Socket}. Both modules have
-%% the same recv, send and close; options and the peer address go through
-%% inet for plain TCP.
+-doc """
+A connection is {gen_tcp, Socket} or {ssl, Socket}. Both modules have
+the same recv, send and close; options and the peer address go through
+inet for plain TCP.
+""".
 sock_recv({Transport, Sock}, Len, Timeout) -> Transport:recv(Sock, Len, Timeout).
 
 sock_send({Transport, Sock}, Data) -> Transport:send(Sock, Data).
@@ -80,10 +86,12 @@ sock_close({Transport, Sock}) -> Transport:close(Sock).
 
 sock_shutdown({Transport, Sock}, How) -> Transport:shutdown(Sock, How).
 
-%% Closing while the client is still sending makes the system reset the
-%% connection, and the client may lose the response we just sent. So stop
-%% writing, read and drop whatever is still coming for a moment, then
-%% close (RFC 9112, 9.6).
+-doc """
+Closing while the client is still sending makes the system reset the
+connection, and the client may lose the response we just sent. So stop
+writing, read and drop whatever is still coming for a moment, then
+close (RFC 9112, 9.6).
+""".
 linger_close(Conn)
 ->
 	_ = sock_shutdown(Conn, write),
@@ -110,9 +118,11 @@ sock_peer({ssl, Sock}) -> ssl:peername(Sock).
 %% Connection handler
 %% ---------------------------------------------------------------------
 
-%% The listener's context: its options, kept in persistent_term by twbs
-%% (reading it copies nothing) and read again for every request, so
-%% twbs:reconfigure/1 reaches connections that are already open.
+-doc """
+The listener's context: its options, kept in persistent_term by twbs
+(reading it copies nothing) and read again for every request, so
+`twbs:reconfigure/1` reaches connections that are already open.
+""".
 -spec context(term()) -> map() | undefined.
 context(Key) -> persistent_term:get(Key, undefined).
 
@@ -216,9 +226,11 @@ closes({_Status, _Headers, {stream, _Producer, close}}) -> true;
 closes({_Status, _Headers, {websocket, _Module, _Arg, _Opts}}) -> true;
 closes(_Response) -> false.
 
-%% Has the server, while stopping, told this connection to finish? The
-%% answer is kept, so a producer that asked first doesn't hide it from
-%% the connection.
+-doc """
+Has the server, while stopping, told this connection to finish? The
+answer is kept, so a producer that asked first doesn't hide it from
+the connection.
+""".
 draining()
 ->
 	receive
@@ -517,8 +529,10 @@ count(Name, Headers) -> length([Value || {Key, Value} <- Headers, Key =:= Name])
 expect_ok(undefined) -> true;
 expect_ok(Expect) -> twbs_text:lower(twbs_text:trim(Expect)) =:= <<"100-continue">>.
 
-%% Deadlines are absolute, so a client can't stretch a request by sending
-%% it a byte at a time: every read gets only the time that is left.
+-doc """
+Deadlines are absolute, so a client can't stretch a request by sending
+it a byte at a time: every read gets only the time that is left.
+""".
 deadline(Ms) -> erlang:monotonic_time(millisecond) + Ms.
 
 time_left(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
@@ -622,7 +636,7 @@ recv_body(Conn, Headers, How, Deadline)
 read_body_as({length, Len}, Conn, Deadline) -> read_exact(Conn, Len, Deadline);
 read_body_as({chunked, MaxBody}, Conn, Deadline) -> read_chunks(Conn, [], 0, Deadline, MaxBody).
 
-%% Clients such as curl wait for this before sending a larger body.
+-doc "Clients such as curl wait for this before sending a larger body.".
 send_continue(Conn, Headers)
 ->
 	case header(<<"expect">>, Headers) of

@@ -1,10 +1,12 @@
 -module(twbs_text).
 
-%% Text helpers for bytes that come from clients. HTTP's tokens (header
-%% names, schemes, codings, media types) are ASCII and compared without
-%% case, but string:lowercase/1 and string:trim/1 expect Unicode and raise
-%% on bytes that aren't UTF-8, which a client can put anywhere. These take
-%% any bytes and only change ASCII.
+-moduledoc """
+Text helpers for bytes that come from clients. HTTP's tokens (header
+names, schemes, codings, media types) are ASCII and compared without
+case, but `string:lowercase/1` and `string:trim/1` expect Unicode and raise
+on bytes that aren't UTF-8, which a client can put anywhere. These take
+any bytes and only change ASCII.
+""".
 
 -export([lower/1, trim/1, utf8/1]).
 
@@ -14,8 +16,10 @@ lower(Text) -> << <<(lower_char(Char))>> || <<Char>> <= iolist_to_binary(Text) >
 lower_char(Char) when Char >= $A, Char =< $Z -> Char + 32;
 lower_char(Char) -> Char.
 
-%% The bytes as valid UTF-8, for logs and JSON: UTF-8 stays as it is, and
-%% anything else is read as Latin-1.
+-doc """
+The bytes as valid UTF-8, for logs and JSON: UTF-8 stays as it is, and
+anything else is read as Latin-1.
+""".
 -spec utf8(binary()) -> binary().
 utf8(Bytes)
 ->
@@ -25,7 +29,7 @@ utf8(Bytes)
 	end
 .
 
-%% Spaces, tabs and line ends off both ends.
+-doc "Spaces, tabs and line ends off both ends.".
 -spec trim(iodata()) -> binary().
 trim(Text)
 ->

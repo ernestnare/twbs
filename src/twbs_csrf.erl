@@ -1,36 +1,42 @@
 -module(twbs_csrf).
 
-%% Protection against cross-site request forgery for pages that log in
-%% with cookies, turned on with the secret and csrf options:
-%%
-%%   twbs:start(#{secret => {env, "TWBS_SECRET"}, session => #{}, csrf => true}).
-%%
-%% Every request then carries a token, Req's csrf_token, which a page puts
-%% into its forms or sends back as a header:
-%%
-%%   <input type="hidden" name="_csrf" value="...csrf_token...">
-%%   fetch(url, {method: "POST", headers: {"X-CSRF-Token": token}})
-%%
-%% A POST, PUT, PATCH or DELETE (any method but GET, HEAD, OPTIONS and
-%% TRACE) that sends cookies must bring the token back, in the
-%% X-CSRF-Token header or a _csrf form field (urlencoded, or multipart up
-%% to max_body), or it gets 403. Requests with a Bearer token in the
-%% Authorization header, or with no cookies at all, are let through: a page
-%% on another site can't make a browser add those. Basic, Digest and NTLM
-%% credentials don't count, as browsers send those by themselves.
-%%
-%% The token is a random value signed with the secret, kept in the
-%% twbs_csrf cookie (readable by the page's scripts, so they can send it).
-%% Another site can neither read the cookie nor make up a token that
-%% matches it. Over HTTPS the cookie is __Host-twbs_csrf: browsers take
-%% such a cookie only from this very host over HTTPS, so a sibling
-%% subdomain, or someone on the network rewriting plain HTTP, can't plant
-%% a token pair of their own.
-%%
-%% csrf_token in Req is the token masked with fresh random bytes, so every
-%% page carries it differently and a compressed page can't give it away
-%% bit by bit (BREACH). Both forms are taken back: the masked one from a
-%% page, and the cookie's own value from a script.
+-moduledoc """
+Protection against cross-site request forgery for pages that log in
+with cookies, turned on with the secret and csrf options:
+
+```erlang
+twbs:start(#{secret => {env, "TWBS_SECRET"}, session => #{}, csrf => true}).
+```
+
+Every request then carries a token, Req's csrf_token, which a page puts
+into its forms or sends back as a header:
+
+```text
+<input type="hidden" name="_csrf" value="...csrf_token...">
+fetch(url, {method: "POST", headers: {"X-CSRF-Token": token}})
+```
+
+A POST, PUT, PATCH or DELETE (any method but GET, HEAD, OPTIONS and
+TRACE) that sends cookies must bring the token back, in the
+X-CSRF-Token header or a _csrf form field (urlencoded, or multipart up
+to max_body), or it gets 403. Requests with a Bearer token in the
+Authorization header, or with no cookies at all, are let through: a page
+on another site can't make a browser add those. Basic, Digest and NTLM
+credentials don't count, as browsers send those by themselves.
+
+The token is a random value signed with the secret, kept in the
+twbs_csrf cookie (readable by the page's scripts, so they can send it).
+Another site can neither read the cookie nor make up a token that
+matches it. Over HTTPS the cookie is __Host-twbs_csrf: browsers take
+such a cookie only from this very host over HTTPS, so a sibling
+subdomain, or someone on the network rewriting plain HTTP, can't plant
+a token pair of their own.
+
+csrf_token in Req is the token masked with fresh random bytes, so every
+page carries it differently and a compressed page can't give it away
+bit by bit (BREACH). Both forms are taken back: the masked one from a
+page, and the cookie's own value from a script.
+""".
 
 -behaviour(twbs_middleware).
 
@@ -45,9 +51,17 @@
 -define(HEADER, <<"x-csrf-token">>).
 -define(SAFE, ['GET', 'HEAD', 'OPTIONS', 'TRACE']).
 
+-doc """
+The token for a page to send back (Req's csrf_token); undefined when
+the csrf option is off.
+""".
 -spec token(twbs:request()) -> binary() | undefined.
 token(Req) -> maps:get(csrf_token, Req, undefined).
 
+-doc """
+The middleware step: 403 for a request that must bring the token back
+and doesn't; otherwise the request goes on with its csrf_token.
+""".
 -spec request(twbs:request(), term()) -> {continue, twbs:request()} | {stop, twbs:response()}.
 request(Req = #{method := Method, headers := Headers}, _Opts)
 ->
@@ -100,7 +114,7 @@ unmask(Masked)
 	end
 .
 
-%% A new token goes out as the cookie with the answer.
+-doc "A new token goes out as the cookie with the answer.".
 -spec response(twbs:request(), twbs:response(), term()) -> twbs:response().
 response(Req = #{csrf_token := Masked}, Response = {Status, Headers, Body}, _Opts)
 ->

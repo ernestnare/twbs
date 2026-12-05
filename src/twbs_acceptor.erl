@@ -1,9 +1,11 @@
 -module(twbs_acceptor).
 
-%% Acceptors: a pool per listen socket (the acceptors option), each
-%% accepting connections and handing every one to a process of its own
-%% (twbs_conn).
-%% Part of twbs, not for use on its own; see twbs.erl.
+-moduledoc """
+Acceptors: a pool per listen socket (the acceptors option), each
+accepting connections and handing every one to a process of its own
+(twbs_conn).
+Part of twbs, not for use on its own; see `twbs`.
+""".
 
 %% For twbs's other modules.
 -export([start_acceptor/3]).
@@ -14,7 +16,7 @@
 
 -include("../include/twbs.hrl").
 
-%% Key names the listener's context in persistent_term (see twbs_conn).
+-doc "Key names the listener's context in persistent_term (see twbs_conn).".
 start_acceptor(Scheme, LSock, Key) -> spawn_link(?MODULE, accept_loop, [Scheme, LSock, Key]).
 
 accept_loop(Scheme, LSock, Key)

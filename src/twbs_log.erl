@@ -1,21 +1,26 @@
 -module(twbs_log).
 
-%% The logger formatter for twbs's handlers (the console, and the
-%% access_log file). The log_format option picks the form:
-%%
-%%   text   one plain line per event; a request looks like
-%%          127.0.0.1 http GET /api/users 200 86 1ms "curl/8.18.0" 1f3a9c0e5b7d2468
-%%   json   one JSON object per line, for log collectors:
-%%          {"time":"2026-12-02T10:00:00.123456Z","level":"notice","type":"access",
-%%           "client":"127.0.0.1","method":"GET","path":"/api/users","status":200,
-%%           "bytes":86,"ms":1,"agent":"curl/8.18.0","request_id":"1f3a9c0e5b7d2468",...}
-%%          other events: {"time":...,"level":"error","msg":"..."}
-%%
-%% A request is logged as a report (a map with type => access) in domain
-%% [twbs, access], so a handler of your own can read its fields directly.
+-moduledoc """
+The logger formatter for twbs's handlers (the console, and the
+access_log file). The log_format option picks the form:
+
+```text
+text   one plain line per event; a request looks like
+       127.0.0.1 http GET /api/users 200 86 1ms "curl/8.18.0" 1f3a9c0e5b7d2468
+json   one JSON object per line, for log collectors:
+       {"time":"2026-12-02T10:00:00.123456Z","level":"notice","type":"access",
+        "client":"127.0.0.1","method":"GET","path":"/api/users","status":200,
+        "bytes":86,"ms":1,"agent":"curl/8.18.0","request_id":"1f3a9c0e5b7d2468",...}
+       other events: {"time":...,"level":"error","msg":"..."}
+```
+
+A request is logged as a report (a map with type => access) in domain
+[twbs, access], so a handler of your own can read its fields directly.
+""".
 
 -export([format/2]).
 
+-doc "The logger formatter callback; the config's format is text (the default) or json.".
 -spec format(logger:log_event(), logger:formatter_config()) -> unicode:chardata().
 format(#{level := Level, msg := Msg, meta := Meta}, Config)
 ->

@@ -1,33 +1,39 @@
 -module(users_api).
 
-%% Example REST API for twbs: users kept in a DETS file, so they survive
-%% restarts and crashes.
-%%
-%%   twbs:start().
-%%   users_api:start().                                   % data/users.dets
-%%   users_api:start(#{file => "C:/data/users.dets"}).    % somewhere else
-%%   twbs:add_route("/api/users", users_api).
-%%
-%%   GET    /api/users        list users, ?limit=&offset=     200 + X-Total-Count, Link
-%%   POST   /api/users        create {"name": .., "email": ..} 201 + Location
-%%   GET    /api/users/Id     one user                        200 / 404
-%%   PUT    /api/users/Id     replace (name required)         200 / 404
-%%   PATCH  /api/users/Id     change some fields              200 / 404
-%%   DELETE /api/users/Id     delete                          204 / 404
-%%
-%% Bodies must be JSON (Content-Type: application/json): 415 otherwise,
-%% 400 if the JSON doesn't parse, 422 if the fields are wrong (a name
-%% longer than 100 characters too), 409 for an email another user already
-%% has (in any case). Every response, errors included, is JSON.
-%%
-%% openapi/0 describes all of this for twbs's /openapi.json and /docs.
-%%
-%% The file is opened by a small gen_server started by start/0,1 (or
-%% start_link/0,1 from a supervisor, see twbs_sup); connection processes
-%% that run handle/1 read and write it through DETS. Writes reach the disk
-%% within a second (auto_save), and a file that wasn't closed cleanly is
-%% repaired the next time it is opened. terminate/2 closes it on stop and
-%% on a supervisor's shutdown.
+-moduledoc """
+Example REST API for twbs: users kept in a DETS file, so they survive
+restarts and crashes.
+
+```erlang
+twbs:start().
+users_api:start().                                   % data/users.dets
+users_api:start(#{file => "C:/data/users.dets"}).    % somewhere else
+twbs:add_route("/api/users", users_api).
+```
+
+```text
+GET    /api/users        list users, ?limit=&offset=     200 + X-Total-Count, Link
+POST   /api/users        create {"name": .., "email": ..} 201 + Location
+GET    /api/users/Id     one user                        200 / 404
+PUT    /api/users/Id     replace (name required)         200 / 404
+PATCH  /api/users/Id     change some fields              200 / 404
+DELETE /api/users/Id     delete                          204 / 404
+```
+
+Bodies must be JSON (Content-Type: application/json): 415 otherwise,
+400 if the JSON doesn't parse, 422 if the fields are wrong (a name
+longer than 100 characters too), 409 for an email another user already
+has (in any case). Every response, errors included, is JSON.
+
+`openapi/0` describes all of this for twbs's /openapi.json and /docs.
+
+The file is opened by a small gen_server started by `start/0,1` (or
+`start_link/0,1` from a supervisor, see twbs_sup); connection processes
+that run `handle/1` read and write it through DETS. Writes reach the disk
+within a second (auto_save), and a file that wasn't closed cleanly is
+repaired the next time it is opened. `terminate/2` closes it on stop and
+on a supervisor's shutdown.
+""".
 
 -behaviour(gen_server).
 
@@ -50,21 +56,29 @@
 %% Store process
 %% ---------------------------------------------------------------------
 
+-doc "Opens the store in data/users.dets, not linked to the caller.".
 -spec start() -> {ok, pid()} | {error, term()}.
 start() -> start(#{}).
 
+-doc """
+Opens the store in the file `#{file => Path}` names, not linked to the
+caller; `{error, already_running}` while it runs.
+""".
 -spec start(options()) -> {ok, pid()} | {error, term()}.
 start(Opts) -> started(gen_server:start({local, ?MODULE}, ?MODULE, Opts, [])).
 
+-doc "As `start/0`, but linked to the caller, for a supervisor.".
 -spec start_link() -> {ok, pid()} | {error, term()}.
 start_link() -> start_link(#{}).
 
+-doc "As `start/1`, but linked to the caller, for a supervisor.".
 -spec start_link(options()) -> {ok, pid()} | {error, term()}.
 start_link(Opts) -> started(gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, [])).
 
 started({error, {already_started, _Pid}}) -> {error, already_running};
 started(Result) -> Result.
 
+-doc "Closes the store; `{error, not_running}` when it isn't open.".
 -spec stop() -> ok | {error, not_running}.
 stop()
 ->
@@ -76,6 +90,7 @@ stop()
 .
 
 %% {error, Reason} makes start/1 return it and the process end normally.
+-doc false.
 -spec init(options()) -> {ok, atom()} | {error, term()}.
 init(Opts)
 ->
@@ -95,6 +110,7 @@ init(Opts)
 
 %% The writes, one at a time; handle/1 reads the file directly. Being one
 %% at a time is also what keeps two users from getting the same email.
+-doc false.
 handle_call({create, Fields}, _From, Table)
 ->
 	case email_taken(Fields, none) of
@@ -135,8 +151,10 @@ handle_call({delete, Id}, _From, Table)
 ;
 handle_call(_Request, _From, Table) -> {reply, {error, unknown_request}, Table}.
 
+-doc false.
 handle_cast(_Request, Table) -> {noreply, Table}.
 
+-doc false.
 terminate(_Reason, Table)
 ->
 	_ = dets:close(Table),
@@ -159,6 +177,7 @@ default_file()
 %% Requests
 %% ---------------------------------------------------------------------
 
+-doc "The handler: answers the requests listed above.".
 -spec handle(twbs:request()) -> twbs:response().
 handle(Req = #{path_info := PathInfo})
 ->
@@ -442,6 +461,7 @@ method_not_allowed(Allow)
 %% Text is in binaries; atoms such as string or users become JSON strings.
 %% ---------------------------------------------------------------------
 
+-doc "The description of the API, for /openapi.json.".
 -spec openapi() -> map().
 openapi()
 ->

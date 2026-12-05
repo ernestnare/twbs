@@ -1,9 +1,11 @@
 -module(twbs_router).
 
-%% Routing: built-in pages, rate limits, CORS preflight and auth, then
-%% handler modules or static files. Also uploads, the redirect to HTTPS
-%% and calling handlers in a worker process.
-%% Part of twbs, not for use on its own; see twbs.erl.
+-moduledoc """
+Routing: built-in pages, rate limits, CORS preflight and auth, then
+handler modules or static files. Also uploads, the redirect to HTTPS
+and calling handlers in a worker process.
+Part of twbs, not for use on its own; see `twbs`.
+""".
 
 %% For twbs's other modules.
 -export([default_upload_dir/0, dispatch/2, match/2, openapi_path/1, rank/1, route_key/1, route_list/1, route_path/1,
@@ -20,8 +22,10 @@
 %% Routing: handler modules first, then static files
 %% ---------------------------------------------------------------------
 
-%% Only plain HTTP is redirected: behind a proxy that says the request came
-%% in over HTTPS, redirecting would loop forever.
+-doc """
+Only plain HTTP is redirected: behind a proxy that says the request came
+in over HTTPS, redirecting would loop forever.
+""".
 dispatch(Req, Ctx) -> dispatch_host(Req, for_host(Req, Ctx)).
 
 dispatch_host(Req = #{scheme := http}, #{redirect := TlsPort}) when is_integer(TlsPort)
@@ -316,19 +320,25 @@ upload_file(Dir)
 	filename:join(Dir, Name)
 .
 
-%% The user's own cache folder, never a shared one such as /tmp:
-%% ~/.cache/twbs/uploads, ~/Library/Caches/twbs/uploads, or
-%% %LOCALAPPDATA%\twbs\Cache\uploads.
+-doc """
+The user's own cache folder, never a shared one such as /tmp:
+~/.cache/twbs/uploads, ~/Library/Caches/twbs/uploads, or
+%LOCALAPPDATA%\twbs\Cache\uploads.
+""".
 default_upload_dir() -> filename:join(filename:basedir(user_cache, "twbs"), "uploads").
 
-%% A file in use is written to, or handed to a handler, within body_timeout
-%% plus handler_timeout; older ones were left by a VM that went down in
-%% the middle of an upload. At least an hour, as another twbs on the same
-%% folder may have longer limits.
+-doc """
+A file in use is written to, or handed to a handler, within body_timeout
+plus handler_timeout; older ones were left by a VM that went down in
+the middle of an upload. At least an hour, as another twbs on the same
+folder may have longer limits.
+""".
 stale_after(#{limits := #{body_timeout := Body, handler_timeout := Handler}}) -> max(?STALE_UPLOAD, Body + Handler).
 
-%% Only upload_* files (part files included) are touched, so an upload_dir
-%% shared with other files is safe.
+-doc """
+Only upload_* files (part files included) are touched, so an upload_dir
+shared with other files is safe.
+""".
 sweep_uploads(Dir, Age)
 ->
 	Oldest = erlang:system_time(second) - Age div 1000,
@@ -434,8 +444,10 @@ find_route(Host, Segments)
 	end
 .
 
-%% {ok, Bindings, Rest} when Key matches the start of Segments: literal
-%% segments must be equal, and a :name segment takes any one segment.
+-doc """
+{ok, Bindings, Rest} when Key matches the start of Segments: literal
+segments must be equal, and a :name segment takes any one segment.
+""".
 -spec match([binary() | {param, binary()}], [binary()]) -> {ok, #{binary() => binary()}, [binary()]} | nomatch.
 match(Key, Segments) -> match(Key, Segments, #{}).
 
@@ -446,7 +458,7 @@ match(_Key, _Segments, _Bindings) -> nomatch.
 
 rank(Key) -> {length(Key), length([Segment || Segment <- Key, is_binary(Segment)])}.
 
-%% The host's routes, or none while the server isn't running.
+-doc "The host's routes, or none while the server isn't running.".
 route_list(Host)
 ->
 	try ets:match_object(?ROUTES, {{Host, '_'}, '_'}) of
@@ -498,9 +510,11 @@ call_handler(Module, Req, Fmt, Timeout, Check)
 	end
 .
 
-%% With Check (the validate_responses option) the handler's answer is
-%% compared with its description here, in the worker, so the time it takes
-%% counts towards handler_timeout.
+-doc """
+With Check (the validate_responses option) the handler's answer is
+compared with its description here, in the worker, so the time it takes
+counts towards handler_timeout.
+""".
 -spec handler_worker(pid(), reference(), module(), twbs:request(), boolean()) -> term().
 handler_worker(Connection, Ref, Module, Req, Check)
 ->
@@ -607,8 +621,10 @@ token_char(Char) -> not lists:member(Char, "()<>@,;:\\\"/[]?={}").
 
 header_value(Value) -> binary:match(Value, [<<"\r">>, <<"\n">>, <<0>>]) =:= nomatch.
 
-%% "/users/:id/posts" -> [<<"users">>, {param, <<"id">>}, <<"posts">>]; the
-%% same for routes and auth prefixes.
+-doc """
+"/users/:id/posts" -> [<<"users">>, {param, <<"id">>}, <<"posts">>]; the
+same for routes and auth prefixes.
+""".
 route_key(Prefix)
 ->
 	Segments = binary:split(unicode:characters_to_binary(Prefix), <<"/">>, [global]),
@@ -618,7 +634,9 @@ route_key(Prefix)
 key_segment(<<":", Name/binary>>) when Name =/= <<>> -> {param, Name};
 key_segment(Segment) -> Segment.
 
-%% Back to text: "/users/:id/posts", or "/users/{id}/posts" for OpenAPI.
+-doc """
+Back to text: "/users/:id/posts", or "/users/{id}/posts" for OpenAPI.
+""".
 route_path(Key) -> iolist_to_binary(["/" | lists:join("/", [path_segment(Segment) || Segment <- Key])]).
 
 openapi_path(Key) -> iolist_to_binary(["/" | lists:join("/", [template_segment(Segment) || Segment <- Key])]).

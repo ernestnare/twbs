@@ -85,6 +85,12 @@ jobs:
         if: matrix.os == 'ubuntu-24.04' && matrix.otp == '28'
         run: erl +Q 65536 -noshell -pa _build/test/lib/twbs/ebin -pa _build/test/lib/twbs/test -eval "twbs_load:run(#{seconds => 3, clients => 50, idle => 2000}), halt()"
 
+      # rebar3 ex_doc still builds the HTML documentation from the
+      # -moduledoc and -doc attributes.
+      - name: Documentation
+        if: matrix.os == 'ubuntu-24.04' && matrix.otp == '28'
+        run: rebar3 ex_doc
+
   # The Linux service scripts on a real systemd service, run as root:
   # install-service.sh, a restart, a crash systemd must recover from,
   # install-service.sh again over the installed copy, then

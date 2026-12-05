@@ -1,316 +1,331 @@
 -module(twbs).
 
-%% A small HTTP/1.1 and HTTPS server: static files plus dynamic handler
-%% modules.
-%%
-%%   twbs:start().                    % port 8080, serves priv/www
-%%   twbs:start(Port).
-%%   twbs:start(Port, DocRoot).
-%%   twbs:start(Options).             % see below
-%%   twbs:stop().
-%%
-%% start/0,1,2 do not link to the caller, so a crash in the shell does not
-%% take the server down. start_link/0,1,2 take the same arguments but link
-%% to the caller; use them from a supervisor.
-%%
-%% Options (a map, every key optional)
-%% -------
-%%   port     => 8080 | false     plain HTTP port; false for HTTPS only
-%%   docroot  => "www"            where static files come from
-%%   https    => #{port       => 8443,          (default 8443)
-%%                 certfile   => "cert.pem",    (required)
-%%                 keyfile    => "key.pem",     (required)
-%%                 cacertfile => "chain.pem",   (intermediate certificates)
-%%                 password   => "..."}         (if the key is encrypted)
-%%   redirect => true             plain HTTP answers every request with a
-%%                                redirect to the HTTPS port
-%%   routes   => [{"/api/users", users_api}]
-%%                                routes to add at start, so they come back
-%%                                when a supervisor restarts the server
-%%   openapi  => #{title => "My API", version => "1.0", description => "..."}
-%%                                info for /openapi.json; false turns off
-%%                                /openapi.json and /docs
-%%   validate => true | false     check requests against the handler's
-%%                                openapi/0 before calling it (default true)
-%%   max_connections => 1024      open connections allowed at once; past it,
-%%                                new ones get 503 (HTTP) or are closed (HTTPS)
-%%   secret   => {env, "TWBS_SECRET"} | <<"at least 32 bytes">>
-%%                                signs session and CSRF cookies; keep it out
-%%                                of version control (default: none)
-%%   session  => #{max_age => 604800, ...}
-%%                                signed cookie sessions, see twbs_session.erl
-%%                                (default false; needs secret)
-%%   csrf     => false            CSRF tokens for cookie-based pages, see
-%%                                twbs_csrf.erl (needs secret)
-%%   middleware => [Module | {Module, Opts}]
-%%                                your own steps in the request pipeline, see
-%%                                twbs_middleware.erl (default [])
-%%   acceptors => 10              processes accepting connections on each
-%%                                listen socket, so many arriving at once
-%%                                don't queue behind one
-%%   ip       => loopback | any | {192,168,1,10}
-%%                                address to listen on; loopback (the default)
-%%                                means only this computer can connect. loopback
-%%                                and any cover IPv6 too (::1 and ::) where the
-%%                                machine has it
-%%   auth     => [{"/api", ["token1", "token2"]}, {"/admin", {env, "ADMIN_TOKENS"}}]
-%%                                paths that need "Authorization: Bearer <token>";
-%%                                {env, Name} reads comma-separated tokens from
-%%                                an environment variable at start, {file, Path}
-%%                                one token per line from a file (# comments);
-%%                                a list may mix tokens and both, as in
-%%                                [{env, "API_TOKENS"}, {file, "data/api_tokens"}]
-%%   cors     => #{origins => any | ["https://app.example.com"], max_age => 600}
-%%                                let browser pages from those origins call the
-%%                                server (default false: no CORS headers)
-%%   hosts    => #{"api.example.com" => #{routes => [...], auth => [...]},
-%%                 "*.example.com" => #{docroot => "sites/www"}}
-%%                                virtual hosts: requests whose Host is one of
-%%                                these (exactly, else the longest *. pattern
-%%                                that fits) use its routes, docroot, auth and
-%%                                cache_control; what it leaves out, and every
-%%                                other host, use the top-level ones (default #{})
-%%   file_cache => 1000           ms a static file's lookup is trusted: its
-%%                                checks, size and date, and the contents of
-%%                                files up to 32 KB, so busy files cost no
-%%                                disk access; a change shows within this
-%%                                long (0: look every time)
-%%   cache_control => [{"/assets/", 31536000}, {"*.woff2", 604800}]
-%%                                Cache-Control for static files: the first
-%%                                rule whose path prefix or *.extension fits
-%%                                wins; seconds give "public, max-age=N", text
-%%                                is sent as it is. Others get no-cache, so
-%%                                browsers revalidate (default [])
-%%   log_format => text | json    how twbs's log lines look, on the console
-%%                                and in access_log (see twbs_log.erl)
-%%   access_log => "log/access.log"
-%%                                one line per request, rotated at 10 MB
-%%                                (default false)
-%%   limits   => #{max_body => 1048576,        bytes in a request body
-%%                 max_upload => 1048576,     a bigger body, up to this, is written
-%%                                            to a temp file for a handler: see
-%%                                            body_file below
-%%                 max_client_connections => 64
-%%                                            open at once from one address (IPv6:
-%%                                            one /64); more get 503. Trusted
-%%                                            proxies aren't limited
-%%                 max_header_size => 32768,  request line and headers (431/414)
-%%                 max_headers => 100,
-%%                 idle_timeout => 30000,     ms between requests
-%%                 header_timeout => 10000,   ms from request line to last header
-%%                 body_timeout => 60000,     ms for the whole body
-%%                 drain_timeout => 3000,     ms on stop for requests in progress
-%%                 handler_timeout => 30000,  ms for a handler's answer, then 504
-%%                 send_timeout => 30000}     ms one write may wait on a client
-%%                                            that doesn't read, then the
-%%                                            connection is closed
-%%                                only the ones given change
-%%   security_headers => true     nosniff, X-Frame-Options, frame-ancestors
-%%                                and Referrer-Policy on every response
-%%                                (a handler's own value wins)
-%%   hsts     => 31536000         Strict-Transport-Security max-age over
-%%                                HTTPS (default false: off, as a self-signed
-%%                                localhost certificate and HSTS don't mix)
-%%   trusted_proxies => [{127,0,0,1}, {{10,0,0,0}, 8}]
-%%                                reverse proxies in front (addresses or
-%%                                networks): from them, X-Forwarded-For gives
-%%                                the client and X-Forwarded-Proto the scheme,
-%%                                both read from the right, past the trusted
-%%                                proxies (default []: both headers ignored)
-%%   rate_limit => #{requests => 600, per => 60, auth_failures => 10}
-%%                                per client per window of per seconds: more
-%%                                requests get 429 with Retry-After, and after
-%%                                auth_failures 401s so does a good token
-%%                                (default false; /healthz is never limited).
-%%                                An IPv6 client is counted by its /64.
-%%   compress => true             gzip handler answers of 1 KB or more in a
-%%                                text type for clients that accept it
-%%   health   => true             GET /healthz answers 200 "ok"
-%%   metrics  => false            GET /metrics in Prometheus' text format, see
-%%                                twbs_metrics.erl; an auth prefix covering
-%%                                /metrics applies to it
-%%   validate_responses => false  log handler answers that don't match their
-%%                                OpenAPI description (twbs_validate.erl)
-%%   upload_dir => "~/.cache/twbs/uploads" (the user's own cache folder)
-%%                                where uploads over max_body are written; on
-%%                                Linux and macOS it must be a real folder
-%%                                this user owns, and is set to mode 0700;
-%%                                upload_* files there untouched for an hour
-%%                                are removed at start and every hour
-%%
-%%   twbs:start(#{https => #{certfile => "certs/cert.pem", keyfile => "certs/key.pem"}}).
-%%
-%% Relative file names are taken from the directory erl was started in.
-%% Both ports share the same routes and static files.
-%%
-%% Dynamic content
-%% ---------------
-%%   twbs:add_route("/demo", twbs_demo).   % /demo and everything under it
-%%   twbs:add_route("/users/:id/posts", posts).   % :id matches one segment
-%%   twbs:add_route("api.example.com", "/v1", api_v1).   % for one host only
-%%   twbs:remove_route("/demo").
-%%   twbs:routes().
-%%
-%% Of the routes that fit a path, the longest wins, and of two as long the
-%% one with more literal segments ("/users/me" beats "/users/:id").
-%%
-%% A handler module exports handle/1. It gets a request map:
-%%
-%%   #{method       => 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | ...
-%%                     (HEAD arrives as 'GET' and twbs drops the body;
-%%                      unusual methods arrive as binaries, e.g. <<"PURGE">>)
-%%     scheme       => http | https
-%%     path         => <<"/demo/hello/Ada">> (as sent, still percent-encoded)
-%%     path_info    => [<<"hello">>, <<"Ada">>] (decoded segments after the route)
-%%     query        => [{<<"name">>, <<"Ada">>}]
-%%     query_string => <<"name=Ada">>
-%%     headers      => [{<<"content-type">>, <<"...">>}]  (names in lower case)
-%%     body         => <<"...">>
-%%     peer         => {{127,0,0,1}, 51234}
-%%     client       => {127,0,0,1}     (the peer, or from X-Forwarded-For
-%%                                       behind a trusted proxy)
-%%     version      => {1, 1}
-%%     body_file    => "C:/.../upload_..." (only for a body over max_body;
-%%                                       body is <<>> then)
-%%     bindings     => #{<<"id">> => <<"7">>}  (the route's :name segments)
-%%     request_id   => <<"1f3a9c0e5b7d2468">>  (also sent back as X-Request-Id)
-%%     session      => #{...}                   (with the session option)
-%%     csrf_token   => <<"...">>                (with the csrf option)
-%%     params       => #{<<"id">> => 42}         (only after validation)
-%%     json         => #{<<"name">> => <<"Ada">>} (only after validation of a JSON body)
-%%     form         => #{<<"title">> => ...}     (only after validation of form data,
-%%     parts        => [Part]                     see twbs_validate.erl)}
-%%
-%% and returns {Status, [{HeaderName, Value}], Body}, where Body is iodata
-%% and Status is 200..599. If handle/1 crashes or returns anything else,
-%% the client gets a 500. Routes added with add_route/2 last until the
-%% server stops; the routes option brings its routes back on every start.
-%% twbs_sup runs twbs and users_api under a supervisor.
-%%
-%% Streaming: Body may be {stream, fun produce/1}. After the head is sent,
-%% produce(Stream) runs in the connection process and sends the body with
-%% twbs:send_chunk(Stream, Data); the body ends when it returns (chunked
-%% for HTTP/1.1, then the connection stays open). twbs:sse(fun produce/1)
-%% gives a Server-Sent Events answer, whose producer sends events with
-%% twbs:send_event(Stream, #{data => ..., event => ..., id => ...}).
-%% When the server stops, a producer waiting in receive gets the message
-%% {twbs, stopping}, and one that doesn't can ask twbs:stopping(); either
-%% way it should return, or the stream is cut off after drain_timeout.
-%% An SSE stream that has sent nothing for 15 s gets a comment line from
-%% twbs, which keeps proxies from cutting it off and shows when the client
-%% has gone: its producer then gets {twbs, stopping} as well.
-%%
-%% WebSockets: return twbs_ws:upgrade(Req, CallbackModule, Arg); see
-%% twbs_ws.erl.
-%%
-%% Uploads: a body over max_body, up to max_upload, isn't read with the
-%% request. Once the request reaches a handler (past the rate limit and
-%% auth, so 100-continue clients send nothing before that), it is written
-%% to a file in upload_dir that the handler gets as body_file, and the
-%% connection closes after the answer. twbs_multipart:parse(Req) reads
-%% form data from the body or the file. Move or read the files in
-%% handle/1: they are deleted after it answers.
-%%
-%% OpenAPI
-%% -------
-%%   GET /openapi.json   OpenAPI 3.1 description of every routed handler
-%%                       that exports openapi/0
-%%   GET /docs           Swagger UI for it (loaded from cdn.jsdelivr.net)
-%%
-%% Both follow auth prefixes like any other path; Swagger UI can't send a
-%% token for /openapi.json, so under auth /docs only works outside a
-%% browser. Integers in JSON bodies, forms and query strings may have at
-%% most 1000 digits; longer ones get 400. An answer lists at most 50
-%% problems, and checking stops about there.
-%%
-%% openapi/0 returns #{paths => #{<<"/">> => ..., <<"/{id}">> => ...},
-%% components => #{schemas => #{...}}}, with paths relative to wherever
-%% the module is routed: twbs adds the route prefix, so moving a handler to
-%% another path moves its spec with it. Text must be binaries (<<"...">>):
-%% the json encoder turns a "string" into a list of numbers. Atoms become
-%% strings, except true, false and null. See users_api:openapi/0.
-%%
-%% With validate on, twbs checks each request to such a handler against
-%% the operation it matches (parameters, Content-Type, JSON body) and
-%% answers 400, 415 or 422 itself when it doesn't fit; see
-%% twbs_validate.erl. Paths and methods the description doesn't list go
-%% to the handler unchecked.
-%%
-%% Request bodies may use Content-Length or chunked encoding, up to 1 MB
-%% (max_body); bigger Content-Length bodies up to max_upload go to handlers
-%% as a file, see Uploads above.
-%% Errors twbs answers itself (400, 404, 413, 500, ...) are JSON when the
-%% request's Accept or Content-Type mentions json, and HTML otherwise.
-%% See users_api.erl for a REST example.
-%%
-%% Time limits: a connection may sit idle for 30 s between requests; once
-%% the request line is in, all headers must follow within 10 s and the
-%% body within 60 s, or the client gets 408.
-%%
-%% Security
-%% --------
-%% Listening on loopback keeps other machines out; ip => any opens the
-%% server to the network. Static paths must match the names on disk
-%% exactly, letter case included, so on Windows and macOS other spellings
-%% and 8.3 short names can't get round auth or the hidden-file rule.
-%% Requests with two Content-Length or Transfer-Encoding headers get 400
-%% (request smuggling), and handlers' headers may not contain line breaks
-%% (response splitting). Paths under an auth prefix need a bearer token,
-%% or get 401 with WWW-Authenticate; /openapi.json marks them so Swagger UI
-%% shows an Authorize button. CORS preflight requests (OPTIONS with an
-%% Origin) are answered by twbs before auth, as browsers send them without
-%% tokens.
-%%
-%% Static files
-%% ------------
-%% Files are streamed in 64 KB chunks, never read whole into memory, and
-%% send_timeout covers every chunk. Every file gets an ETag and Last-Modified, with Cache-Control:
-%% no-cache, so browsers revalidate and get a short 304 when nothing
-%% changed. A single "Range: bytes=..." gets 206 (or 416 when it is past
-%% the end). Text files between 1 KB and 1 MB are gzipped for clients
-%% that accept it, once for each version of a file: up to 32 MB of
-%% gzipped files are kept in memory.
-%%
-%% Health, metrics and certificates
-%% --------------------------------
-%%   GET /healthz       200 "ok" while the server runs (health option)
-%%   GET /metrics       request counts, durations, bytes and open
-%%                      connections for Prometheus (metrics option)
-%%   twbs:reload_certificates()
-%%                      new HTTPS connections use the certificate files as
-%%                      they are now; the server also looks for changed
-%%                      files every 30 s, so a renewal needs no restart
-%%
-%% Logging and monitoring
-%% ----------------------
-%% Messages go through logger (domain [twbs]) to a console handler of
-%% twbs's own; one report per request goes to domain [twbs, access], which
-%% the access_log file handler collects too. log_format picks plain lines
-%% or JSON (twbs_log.erl). To keep requests out of the shell:
-%%   logger:add_handler_filter(twbs_console, no_access, {fun logger_filters:domain/2, {stop, equal, [twbs, access]}}).
-%%
-%% twbs_events.erl has events for monitoring (request start and stop,
-%% handler crashes and timeouts, rate limits, refused connections), the
-%% way the telemetry library has them; /metrics is built on them.
-%%
-%% The server process
-%% ------------------
-%% A gen_server registered as twbs. It opens the listen sockets, starts the
-%% acceptors for each (twbs_acceptor), owns the route table, and answers
-%% add_route, remove_route, routes and reconfigure. Requests never pass
-%% through it: each connection has a process of its own (twbs_conn).
-%%
-%% The options each listener's connections work with are kept in
-%% persistent_term, read for every request, so reconfigure/1 changes
-%% them for open connections too, without closing a socket.
-%%
-%% Being a gen_server it waits inside OTP's gen_server module, so reloading
-%% twbs never kills it, and sys:get_state(twbs), sys:trace(twbs, true),
-%% sys:suspend/1 and release upgrades work. An acceptor that a reload kills
-%% is started again on the new code. Connections busy in old code when it
-%% is purged are closed; clients just reconnect. stop/0, proc_lib:stop/1
-%% and a supervisor's shutdown all go through terminate/2, which closes
-%% every open connection.
+-moduledoc """
+A small HTTP/1.1 and HTTPS server: static files plus dynamic handler
+modules.
+
+```erlang
+twbs:start().                    % port 8080, serves priv/www
+twbs:start(Port).
+twbs:start(Port, DocRoot).
+twbs:start(Options).             % see below
+twbs:stop().
+```
+
+`start/0,1,2` do not link to the caller, so a crash in the shell does not
+take the server down. `start_link/0,1,2` take the same arguments but link
+to the caller; use them from a supervisor.
+
+## Options (a map, every key optional)
+
+```text
+port     => 8080 | false     plain HTTP port; false for HTTPS only
+docroot  => "www"            where static files come from
+https    => #{port       => 8443,          (default 8443)
+              certfile   => "cert.pem",    (required)
+              keyfile    => "key.pem",     (required)
+              cacertfile => "chain.pem",   (intermediate certificates)
+              password   => "..."}         (if the key is encrypted)
+redirect => true             plain HTTP answers every request with a
+                             redirect to the HTTPS port
+routes   => [{"/api/users", users_api}]
+                             routes to add at start, so they come back
+                             when a supervisor restarts the server
+openapi  => #{title => "My API", version => "1.0", description => "..."}
+                             info for /openapi.json; false turns off
+                             /openapi.json and /docs
+validate => true | false     check requests against the handler's
+                             openapi/0 before calling it (default true)
+max_connections => 1024      open connections allowed at once; past it,
+                             new ones get 503 (HTTP) or are closed (HTTPS)
+secret   => {env, "TWBS_SECRET"} | <<"at least 32 bytes">>
+                             signs session and CSRF cookies; keep it out
+                             of version control (default: none)
+session  => #{max_age => 604800, ...}
+                             signed cookie sessions, see twbs_session.erl
+                             (default false; needs secret)
+csrf     => false            CSRF tokens for cookie-based pages, see
+                             twbs_csrf.erl (needs secret)
+middleware => [Module | {Module, Opts}]
+                             your own steps in the request pipeline, see
+                             twbs_middleware.erl (default [])
+acceptors => 10              processes accepting connections on each
+                             listen socket, so many arriving at once
+                             don't queue behind one
+ip       => loopback | any | {192,168,1,10}
+                             address to listen on; loopback (the default)
+                             means only this computer can connect. loopback
+                             and any cover IPv6 too (::1 and ::) where the
+                             machine has it
+auth     => [{"/api", ["token1", "token2"]}, {"/admin", {env, "ADMIN_TOKENS"}}]
+                             paths that need "Authorization: Bearer <token>";
+                             {env, Name} reads comma-separated tokens from
+                             an environment variable at start, {file, Path}
+                             one token per line from a file (# comments);
+                             a list may mix tokens and both, as in
+                             [{env, "API_TOKENS"}, {file, "data/api_tokens"}]
+cors     => #{origins => any | ["https://app.example.com"], max_age => 600}
+                             let browser pages from those origins call the
+                             server (default false: no CORS headers)
+hosts    => #{"api.example.com" => #{routes => [...], auth => [...]},
+              "*.example.com" => #{docroot => "sites/www"}}
+                             virtual hosts: requests whose Host is one of
+                             these (exactly, else the longest *. pattern
+                             that fits) use its routes, docroot, auth and
+                             cache_control; what it leaves out, and every
+                             other host, use the top-level ones (default #{})
+file_cache => 1000           ms a static file's lookup is trusted: its
+                             checks, size and date, and the contents of
+                             files up to 32 KB, so busy files cost no
+                             disk access; a change shows within this
+                             long (0: look every time)
+cache_control => [{"/assets/", 31536000}, {"*.woff2", 604800}]
+                             Cache-Control for static files: the first
+                             rule whose path prefix or *.extension fits
+                             wins; seconds give "public, max-age=N", text
+                             is sent as it is. Others get no-cache, so
+                             browsers revalidate (default [])
+log_format => text | json    how twbs's log lines look, on the console
+                             and in access_log (see twbs_log.erl)
+access_log => "log/access.log"
+                             one line per request, rotated at 10 MB
+                             (default false)
+limits   => #{max_body => 1048576,        bytes in a request body
+              max_upload => 1048576,     a bigger body, up to this, is written
+                                         to a temp file for a handler: see
+                                         body_file below
+              max_client_connections => 64
+                                         open at once from one address (IPv6:
+                                         one /64); more get 503. Trusted
+                                         proxies aren't limited
+              max_header_size => 32768,  request line and headers (431/414)
+              max_headers => 100,
+              idle_timeout => 30000,     ms between requests
+              header_timeout => 10000,   ms from request line to last header
+              body_timeout => 60000,     ms for the whole body
+              drain_timeout => 3000,     ms on stop for requests in progress
+              handler_timeout => 30000,  ms for a handler's answer, then 504
+              send_timeout => 30000}     ms one write may wait on a client
+                                         that doesn't read, then the
+                                         connection is closed
+                             only the ones given change
+security_headers => true     nosniff, X-Frame-Options, frame-ancestors
+                             and Referrer-Policy on every response
+                             (a handler's own value wins)
+hsts     => 31536000         Strict-Transport-Security max-age over
+                             HTTPS (default false: off, as a self-signed
+                             localhost certificate and HSTS don't mix)
+trusted_proxies => [{127,0,0,1}, {{10,0,0,0}, 8}]
+                             reverse proxies in front (addresses or
+                             networks): from them, X-Forwarded-For gives
+                             the client and X-Forwarded-Proto the scheme,
+                             both read from the right, past the trusted
+                             proxies (default []: both headers ignored)
+rate_limit => #{requests => 600, per => 60, auth_failures => 10}
+                             per client per window of per seconds: more
+                             requests get 429 with Retry-After, and after
+                             auth_failures 401s so does a good token
+                             (default false; /healthz is never limited).
+                             An IPv6 client is counted by its /64.
+compress => true             gzip handler answers of 1 KB or more in a
+                             text type for clients that accept it
+health   => true             GET /healthz answers 200 "ok"
+metrics  => false            GET /metrics in Prometheus' text format, see
+                             twbs_metrics.erl; an auth prefix covering
+                             /metrics applies to it
+validate_responses => false  log handler answers that don't match their
+                             OpenAPI description (twbs_validate.erl)
+upload_dir => "~/.cache/twbs/uploads" (the user's own cache folder)
+                             where uploads over max_body are written; on
+                             Linux and macOS it must be a real folder
+                             this user owns, and is set to mode 0700;
+                             upload_* files there untouched for an hour
+                             are removed at start and every hour
+```
+
+```erlang
+twbs:start(#{https => #{certfile => "certs/cert.pem", keyfile => "certs/key.pem"}}).
+```
+
+Relative file names are taken from the directory erl was started in.
+Both ports share the same routes and static files.
+
+## Dynamic content
+
+```erlang
+twbs:add_route("/demo", twbs_demo).   % /demo and everything under it
+twbs:add_route("/users/:id/posts", posts).   % :id matches one segment
+twbs:add_route("api.example.com", "/v1", api_v1).   % for one host only
+twbs:remove_route("/demo").
+twbs:routes().
+```
+
+Of the routes that fit a path, the longest wins, and of two as long the
+one with more literal segments ("/users/me" beats "/users/:id").
+
+A handler module exports `handle/1`. It gets a request map:
+
+```text
+#{method       => 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | ...
+                  (HEAD arrives as 'GET' and twbs drops the body;
+                   unusual methods arrive as binaries, e.g. <<"PURGE">>)
+  scheme       => http | https
+  path         => <<"/demo/hello/Ada">> (as sent, still percent-encoded)
+  path_info    => [<<"hello">>, <<"Ada">>] (decoded segments after the route)
+  query        => [{<<"name">>, <<"Ada">>}]
+  query_string => <<"name=Ada">>
+  headers      => [{<<"content-type">>, <<"...">>}]  (names in lower case)
+  body         => <<"...">>
+  peer         => {{127,0,0,1}, 51234}
+  client       => {127,0,0,1}     (the peer, or from X-Forwarded-For
+                                    behind a trusted proxy)
+  version      => {1, 1}
+  body_file    => "C:/.../upload_..." (only for a body over max_body;
+                                    body is <<>> then)
+  bindings     => #{<<"id">> => <<"7">>}  (the route's :name segments)
+  request_id   => <<"1f3a9c0e5b7d2468">>  (also sent back as X-Request-Id)
+  session      => #{...}                   (with the session option)
+  csrf_token   => <<"...">>                (with the csrf option)
+  params       => #{<<"id">> => 42}         (only after validation)
+  json         => #{<<"name">> => <<"Ada">>} (only after validation of a JSON body)
+  form         => #{<<"title">> => ...}     (only after validation of form data,
+  parts        => [Part]                     see twbs_validate.erl)}
+```
+
+and returns {Status, [{HeaderName, Value}], Body}, where Body is iodata
+and Status is 200..599. If `handle/1` crashes or returns anything else,
+the client gets a 500. Routes added with `add_route/2` last until the
+server stops; the routes option brings its routes back on every start.
+twbs_sup runs twbs and users_api under a supervisor.
+
+Streaming: Body may be `{stream, fun produce/1}`. After the head is sent,
+`produce(Stream)` runs in the connection process and sends the body with
+`twbs:send_chunk(Stream, Data)`; the body ends when it returns (chunked
+for HTTP/1.1, then the connection stays open). `twbs:sse(fun produce/1)`
+gives a Server-Sent Events answer, whose producer sends events with
+`twbs:send_event(Stream, #{data => ..., event => ..., id => ...})`.
+When the server stops, a producer waiting in receive gets the message
+`{twbs, stopping}`, and one that doesn't can ask `twbs:stopping()`; either
+way it should return, or the stream is cut off after drain_timeout.
+An SSE stream that has sent nothing for 15 s gets a comment line from
+twbs, which keeps proxies from cutting it off and shows when the client
+has gone: its producer then gets `{twbs, stopping}` as well.
+
+WebSockets: return `twbs_ws:upgrade(Req, CallbackModule, Arg)`; see
+`twbs_ws`.
+
+Uploads: a body over max_body, up to max_upload, isn't read with the
+request. Once the request reaches a handler (past the rate limit and
+auth, so 100-continue clients send nothing before that), it is written
+to a file in upload_dir that the handler gets as body_file, and the
+connection closes after the answer. `twbs_multipart:parse(Req)` reads
+form data from the body or the file. Move or read the files in
+`handle/1`: they are deleted after it answers.
+
+## OpenAPI
+
+```text
+GET /openapi.json   OpenAPI 3.1 description of every routed handler
+                    that exports openapi/0
+GET /docs           Swagger UI for it (loaded from cdn.jsdelivr.net)
+```
+
+Both follow auth prefixes like any other path; Swagger UI can't send a
+token for /openapi.json, so under auth /docs only works outside a
+browser. Integers in JSON bodies, forms and query strings may have at
+most 1000 digits; longer ones get 400. An answer lists at most 50
+problems, and checking stops about there.
+
+`openapi/0` returns #{paths => #{<<"/">> => ..., <<"/{id}">> => ...},
+components => #{schemas => #{...}}}, with paths relative to wherever
+the module is routed: twbs adds the route prefix, so moving a handler to
+another path moves its spec with it. Text must be binaries (<<"...">>):
+the json encoder turns a "string" into a list of numbers. Atoms become
+strings, except true, false and null. See `users_api:openapi/0`.
+
+With validate on, twbs checks each request to such a handler against
+the operation it matches (parameters, Content-Type, JSON body) and
+answers 400, 415 or 422 itself when it doesn't fit; see
+`twbs_validate`. Paths and methods the description doesn't list go
+to the handler unchecked.
+
+Request bodies may use Content-Length or chunked encoding, up to 1 MB
+(max_body); bigger Content-Length bodies up to max_upload go to handlers
+as a file, see Uploads above.
+Errors twbs answers itself (400, 404, 413, 500, ...) are JSON when the
+request's Accept or Content-Type mentions json, and HTML otherwise.
+See `users_api` for a REST example.
+
+Time limits: a connection may sit idle for 30 s between requests; once
+the request line is in, all headers must follow within 10 s and the
+body within 60 s, or the client gets 408.
+
+## Security
+Listening on loopback keeps other machines out; ip => any opens the
+server to the network. Static paths must match the names on disk
+exactly, letter case included, so on Windows and macOS other spellings
+and 8.3 short names can't get round auth or the hidden-file rule.
+Requests with two Content-Length or Transfer-Encoding headers get 400
+(request smuggling), and handlers' headers may not contain line breaks
+(response splitting). Paths under an auth prefix need a bearer token,
+or get 401 with WWW-Authenticate; /openapi.json marks them so Swagger UI
+shows an Authorize button. CORS preflight requests (OPTIONS with an
+Origin) are answered by twbs before auth, as browsers send them without
+tokens.
+
+## Static files
+Files are streamed in 64 KB chunks, never read whole into memory, and
+send_timeout covers every chunk. Every file gets an ETag and Last-Modified, with Cache-Control:
+no-cache, so browsers revalidate and get a short 304 when nothing
+changed. A single "Range: bytes=..." gets 206 (or 416 when it is past
+the end). Text files between 1 KB and 1 MB are gzipped for clients
+that accept it, once for each version of a file: up to 32 MB of
+gzipped files are kept in memory.
+
+## Health, metrics and certificates
+
+```text
+GET /healthz       200 "ok" while the server runs (health option)
+GET /metrics       request counts, durations, bytes and open
+                   connections for Prometheus (metrics option)
+twbs:reload_certificates()
+                   new HTTPS connections use the certificate files as
+                   they are now; the server also looks for changed
+                   files every 30 s, so a renewal needs no restart
+```
+
+## Logging and monitoring
+Messages go through logger (domain [twbs]) to a console handler of
+twbs's own; one report per request goes to domain [twbs, access], which
+the access_log file handler collects too. log_format picks plain lines
+or JSON (`twbs_log`). To keep requests out of the shell:
+
+```erlang
+logger:add_handler_filter(twbs_console, no_access, {fun logger_filters:domain/2, {stop, equal, [twbs, access]}}).
+```
+
+`twbs_events` has events for monitoring (request start and stop,
+handler crashes and timeouts, rate limits, refused connections), the
+way the telemetry library has them; /metrics is built on them.
+
+## The server process
+A gen_server registered as twbs. It opens the listen sockets, starts the
+acceptors for each (twbs_acceptor), owns the route table, and answers
+add_route, remove_route, routes and reconfigure. Requests never pass
+through it: each connection has a process of its own (twbs_conn).
+
+The options each listener's connections work with are kept in
+persistent_term, read for every request, so `reconfigure/1` changes
+them for open connections too, without closing a socket.
+
+Being a gen_server it waits inside OTP's gen_server module, so reloading
+twbs never kills it, and `sys:get_state(twbs)`, `sys:trace(twbs, true)`,
+`sys:suspend/1` and release upgrades work. An acceptor that a reload kills
+is started again on the new code. Connections busy in old code when it
+is purged are closed; clients just reconnect. `stop/0`, `proc_lib:stop/1`
+and a supervisor's shutdown all go through `terminate/2`, which closes
+every open connection.
+""".
 
 -behaviour(gen_server).
 
@@ -376,7 +391,7 @@
 	cacertfile => file:filename_all(),
 	password => string()}.
 
-%% What a handler's handle/1 gets; see the comment at the top.
+-doc "What a handler's `handle/1` gets; see the comment at the top.".
 -type request() :: #{
 	method := atom() | binary(),
 	scheme := http | https,
@@ -400,17 +415,19 @@
 	params => #{binary() => term()},
 	json => term()}.
 
-%% What a handler returns. Status must be 200..599. With {stream, Producer}
-%% as the body, Producer(Stream) is called once the head has been sent and
-%% writes the body with send_chunk/2 or send_event/2; the body ends when it
-%% returns. A 101 with a websocket body comes from twbs_ws:upgrade/3,4.
+-doc """
+What a handler returns. Status must be 200..599. With {stream, Producer}
+as the body, Producer(Stream) is called once the head has been sent and
+writes the body with `send_chunk/2` or `send_event/2`; the body ends when it
+returns. A 101 with a websocket body comes from `twbs_ws:upgrade/3,4`.
+""".
 -type response() :: {100..599, [{iodata(), iodata()}], body()}.
 -type body() :: iodata() | {stream, fun((stream()) -> term())} | {websocket, module(), term(), twbs_ws:options()}.
 
 -type conn() :: {gen_tcp, inet:socket()} | {ssl, ssl:sslsocket()}.
 -opaque stream() :: {twbs_stream, conn(), chunked | close} | {twbs_sse, pid()}.
 
-%% A Server-Sent Event; a bare iodata() is the same as #{data => Data}.
+-doc "A Server-Sent Event; a bare iodata() is the same as #{data => Data}.".
 -type event() :: iodata() | #{
 	data => iodata(),
 	event => iodata(),
@@ -437,23 +454,37 @@
 %% API
 %% ---------------------------------------------------------------------
 
+-doc """
+Starts the server with the default options: plain HTTP on port 8080,
+for this computer only, serving priv/www.
+""".
 -spec start() -> {ok, pid()} | {error, term()}.
 start() -> start(#{}).
 
+-doc """
+Starts the server on Port, or with Options (see the module
+documentation). Neither links to the caller. {error, Reason} for an
+option that isn't valid or a port that can't be opened, and
+`{error, {already_running, twbs}}` while a server runs.
+""".
 -spec start(inet:port_number() | options()) -> {ok, pid()} | {error, term()}.
 start(Port) when is_integer(Port) -> start(#{port => Port});
 start(Opts) when is_map(Opts) -> start_server(start, Opts).
 
+-doc "Starts the server on Port, serving static files from DocRoot.".
 -spec start(inet:port_number(), file:filename_all()) -> {ok, pid()} | {error, term()}.
 start(Port, DocRoot) -> start(#{port => Port, docroot => DocRoot}).
 
+-doc "As `start/0`, but linked to the caller, for a supervisor.".
 -spec start_link() -> {ok, pid()} | {error, term()}.
 start_link() -> start_link(#{}).
 
+-doc "As `start/1`, but linked to the caller, for a supervisor.".
 -spec start_link(inet:port_number() | options()) -> {ok, pid()} | {error, term()}.
 start_link(Port) when is_integer(Port) -> start_link(#{port => Port});
 start_link(Opts) when is_map(Opts) -> start_server(start_link, Opts).
 
+-doc "As `start/2`, but linked to the caller, for a supervisor.".
 -spec start_link(inet:port_number(), file:filename_all()) -> {ok, pid()} | {error, term()}.
 start_link(Port, DocRoot) -> start_link(#{port => Port, docroot => DocRoot}).
 
@@ -470,8 +501,10 @@ start_server(How, Opts)
 	end
 .
 
-%% Returns once the server has closed its ports and connections and is
-%% gone, so a new one can start straight away.
+-doc """
+Returns once the server has closed its ports and connections and is
+gone, so a new one can start straight away.
+""".
 -spec stop() -> ok | {error, not_running}.
 stop()
 ->
@@ -482,12 +515,19 @@ stop()
 	end
 .
 
-%% Send every request whose path starts with Prefix to Module:handle/1.
-%% The longest matching prefix wins, and routes win over static files.
-%% With Host, only for that host of the hosts option.
+-doc """
+Send every request whose path starts with Prefix to Module:handle/1.
+The longest matching prefix wins, and routes win over static files.
+With Host, only for that host of the hosts option.
+""".
 -spec add_route(iodata(), module()) -> ok | {error, term()}.
 add_route(Prefix, Module) -> add_route(default, Prefix, Module).
 
+-doc """
+As `add_route/2`, for requests to Host only, one of the hosts option's
+names; default stands for the top-level routes. Module must export
+handle/1, or it is `{error, {no_handle_function, Module}}`.
+""".
 -spec add_route(default | iodata(), iodata(), module()) -> ok | {error, term()}.
 add_route(Host, Prefix, Module)
 ->
@@ -513,37 +553,50 @@ check_handler(Module)
 	end
 .
 
+-doc "Removes the route for Prefix; `{error, no_such_route}` when there is none.".
 -spec remove_route(iodata()) -> ok | {error, no_such_route | not_running | term()}.
 remove_route(Prefix) -> remove_route(default, Prefix).
 
+-doc "As `remove_route/1`, for a route of Host (see `add_route/3`).".
 -spec remove_route(default | iodata(), iodata()) -> ok | {error, no_such_route | not_running | term()}.
 remove_route(Host, Prefix) -> call({remove_route, host_key(Host), twbs_router:route_key(Prefix)}).
 
+-doc """
+The routes, as `[{Prefix, Module}]` sorted by prefix, or
+`{error, not_running}`.
+""".
 -spec routes() -> [{binary(), module()}] | {error, not_running | term()}.
 routes() -> routes(default).
 
+-doc "As `routes/0`, for the routes of Host (see `add_route/3`).".
 -spec routes(default | iodata()) -> [{binary(), module()}] | {error, not_running | term()}.
 routes(Host) -> call({routes, host_key(Host)}).
 
-%% Changes options while the server runs: Changes is merged into the
-%% options it was started with, checked as start/1 checks them, and
-%% applied without closing a socket. Open connections take the new
-%% options from their next request. Giving routes or hosts replaces the
-%% route table, routes added with add_route/2,3 included. The listen
-%% sockets can't change: port, ip, https, redirect and acceptors give
-%% {error, {not_reloadable, Key}} (certificates have reload_certificates/0).
+-doc """
+Changes options while the server runs: Changes is merged into the
+options it was started with, checked as `start/1` checks them, and
+applied without closing a socket. Open connections take the new
+options from their next request. Giving routes or hosts replaces the
+route table, routes added with `add_route/2,3` included. The listen
+sockets can't change: port, ip, https, redirect and acceptors give
+{error, {not_reloadable, Key}} (certificates have `reload_certificates/0`).
+""".
 -spec reconfigure(options()) -> ok | {error, term()}.
 reconfigure(Changes) when is_map(Changes) -> call({reconfigure, Changes}).
 
-%% Makes new HTTPS connections use the certificate and key files as they
-%% are now, e.g. after a renewal; connections already open keep the old
-%% ones. The server also does this by itself within ?CERT_CHECK ms of the
-%% files changing.
+-doc """
+Makes new HTTPS connections use the certificate and key files as they
+are now, e.g. after a renewal; connections already open keep the old
+ones. The server also does this by itself within 30 seconds of the
+files changing.
+""".
 -spec reload_certificates() -> ok | {error, not_running | no_https | {bad_certificate_file, file:filename_all()}}.
 reload_certificates() -> call(reload_certificates).
 
-%% Sends part of a streamed body. {error, _} once the client has gone, so
-%% the producer should stop then.
+-doc """
+Sends part of a streamed body. {error, _} once the client has gone, so
+the producer should stop then.
+""".
 -spec send_chunk(stream(), iodata()) -> ok | {error, term()}.
 send_chunk(Stream, Data)
 ->
@@ -560,15 +613,22 @@ send_chunk(Stream, Data)
 	end
 .
 
-%% A Server-Sent Events response; Producer sends the events with
-%% send_event/2. When nothing has been sent for 15 s, twbs sends a comment
-%% line itself: proxies cut connections that stay quiet, and a client that
-%% has gone is only noticed when a write fails. Once it has, the producer
-%% gets the message {twbs, stopping}, as when the server stops, and should
-%% return. sse/2 takes #{heartbeat => Ms}, or false for no comment lines.
+-doc """
+A Server-Sent Events response; Producer sends the events with
+`send_event/2`. When nothing has been sent for 15 s, twbs sends a comment
+line itself: proxies cut connections that stay quiet, and a client that
+has gone is only noticed when a write fails. Once it has, the producer
+gets the message {twbs, stopping}, as when the server stops, and should
+return. `sse/2` takes #{heartbeat => Ms}, or false for no comment lines.
+""".
 -spec sse(fun((stream()) -> term())) -> response().
 sse(Producer) -> sse(Producer, #{}).
 
+-doc """
+As `sse/1`, with options: `#{heartbeat => Ms}` sets how long a stream
+may stay quiet before twbs sends a comment line (15 s by default), and
+`#{heartbeat => false}` sends none.
+""".
 -spec sse(fun((stream()) -> term()), #{heartbeat => pos_integer() | false}) -> response().
 sse(Producer, Opts) when is_function(Producer, 1), is_map(Opts)
 ->
@@ -584,14 +644,20 @@ heartbeat(false) -> false;
 heartbeat(Ms) when is_integer(Ms), Ms > 0 -> Ms;
 heartbeat(_Other) -> error({bad_option, heartbeat}).
 
-%% For a stream producer or a WebSocket callback, in the connection
-%% process: true once the server is stopping, or once the client of a
-%% Server-Sent Events stream has gone. A producer that waits in receive
-%% gets the message {twbs, stopping} instead, and should match it and
-%% return; otherwise the stream is cut off after drain_timeout.
+-doc """
+For a stream producer or a WebSocket callback, in the connection
+process: true once the server is stopping, or once the client of a
+Server-Sent Events stream has gone. A producer that waits in receive
+gets the message {twbs, stopping} instead, and should match it and
+return; otherwise the stream is cut off after drain_timeout.
+""".
 -spec stopping() -> boolean().
 stopping() -> twbs_conn:draining().
 
+-doc """
+Sends one Server-Sent Event: a map of data, event, id and retry, or the
+data alone. {error, _} once the client has gone.
+""".
 -spec send_event(stream(), event()) -> ok | {error, term()}.
 send_event(Stream, Event) when is_map(Event) -> send_chunk(Stream, [twbs_http:event_lines(Event), "\n"]);
 send_event(Stream, Data) -> send_event(Stream, #{data => Data}).
@@ -856,6 +922,7 @@ proxy_options([Address | Rest], Acc)
 	end
 .
 
+-doc false.
 address_bits(Address) when tuple_size(Address) =:= 4 -> 32;
 address_bits(_Address) -> 128.
 
@@ -961,6 +1028,7 @@ file_tokens(_Bytes) -> [].
 
 %% A token from a client is hashed as the bytes it sent, which need not be
 %% UTF-8; one from the options as its UTF-8 bytes.
+-doc false.
 token_hash(Token) when is_binary(Token) -> crypto:hash(sha256, Token);
 token_hash(Token) -> crypto:hash(sha256, unicode:characters_to_binary(Token)).
 
@@ -1061,6 +1129,7 @@ check_files(Tls)
 
 %% {error, Reason} makes start/1 return it and the process end normally,
 %% so a failed start doesn't take a linked shell down with it.
+-doc false.
 -spec init({map(), map()}) -> {ok, #state{}} | {error, term()}.
 init({Given, Opts = #{docroot := DocRoot, limits := #{drain_timeout := Drain}}})
 ->
@@ -1112,6 +1181,7 @@ init({Given, Opts = #{docroot := DocRoot, limits := #{drain_timeout := Drain}}})
 	end
 .
 
+-doc false.
 handle_call({add_route, Host, Key, Module}, _From, S)
 ->
 	ets:insert(?ROUTES, {{Host, Key}, Module}),
@@ -1179,8 +1249,10 @@ insert_routes(#{routes := Routes, hosts := Hosts})
 	ok
 .
 
+-doc false.
 handle_cast(_Request, S) -> {noreply, S}.
 
+-doc false.
 handle_info({'EXIT', Pid, Reason}, S = #state{listeners = Listeners})
 ->
 	case [Listener || Listener = {_, _, _, Acceptors, _} <- Listeners, lists:member(Pid, Acceptors)] of
@@ -1239,12 +1311,15 @@ handle_info(sweep, S = #state{opts = Opts})
 handle_info(_Message, S) -> {noreply, S}.
 
 %% For stop/0, proc_lib:stop/1, a supervisor's shutdown and a crash alike.
+-doc false.
 terminate(_Reason, #state{listeners = Listeners, drain_timeout = Drain}) -> shutdown(Listeners, Drain).
 
+-doc false.
 code_change(_OldVsn, S, _Extra) -> {ok, S}.
 
 %% Crash reports and sys:get_status/1 show the state without the token
 %% hashes.
+-doc false.
 format_status(Status = #{state := S = #state{}})
 ->
 	Status#{state := S#state{given = hidden, opts = hidden}}
@@ -1565,6 +1640,7 @@ drain(Deadline)
 .
 
 %% Each connection notes whether it is waiting for a request or busy with one.
+-doc false.
 mark(State) -> catch ets:update_element(?CONNS, self(), {2, State}).
 
 %% ---------------------------------------------------------------------

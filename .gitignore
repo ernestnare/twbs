@@ -11,3 +11,6 @@ log/
 
 # Erlang crash dumps
 erl_crash.dump
+
+# rebar3 ex_doc output.
+doc/
