@@ -118,7 +118,7 @@ it by hand, for example in PowerShell, in the deployed copy:
 ```powershell
 $bytes = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
 $cookie = -join ($bytes | ForEach-Object { $_.ToString("x2") })
-(Get-Content releases\0.4.0\vm.args) -replace 'REPLACE_WITH_A_RANDOM_COOKIE', $cookie | Set-Content releases\0.4.0\vm.args
+(Get-Content releases\0.5.0\vm.args) -replace 'REPLACE_WITH_A_RANDOM_COOKIE', $cookie | Set-Content releases\0.5.0\vm.args
 ```
 
 The app's metadata lives in `src/twbs.app.src`. rebar3 turns it into
@@ -144,10 +144,10 @@ Then it:
 - creates `data\api_tokens` with one random token for `/api`, unless the
   file exists (it doesn't print the token: an administrator can read it
   in the file);
-- installs the service `twbs_0.4.0`, set to start with Windows, run as
+- installs the service `twbs_0.5.0`, set to start with Windows, run as
   `NT AUTHORITY\LocalService` and restart the node if it dies;
 - gives the service's registry key
-  (`HKLM\SOFTWARE\Ericsson\Erlang\ErlSrv\1.1\twbs_0.4.0`) the same rights,
+  (`HKLM\SOFTWARE\Ericsson\Erlang\ErlSrv\1.1\twbs_0.5.0`) the same rights,
   with LocalService read only: erlsrv keeps a copy of `vm.args` there,
   cookie included, and by default every user can read it;
 - starts it and waits for `/healthz`.
