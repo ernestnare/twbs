@@ -36,6 +36,7 @@ features_test_()
 		{"virtual hosts", ?_test(virtual_hosts())},
 		{"Content-Security-Policy", ?_test(with(#{csp => "default-src 'self'"}, fun csp/0))},
 		{"cross-origin isolation headers", ?_test(with(#{}, fun isolation/0))},
+		{"Permissions-Policy", ?_test(with(#{}, fun permissions/0))},
 		{"options changed while running", ?_test(with(#{}, fun reconfigure/0))},
 		{"JSON access log", ?_test(json_log())},
 		{"refused connections reported", ?_test(with(client_options(), fun refused_event/0))},
@@ -327,6 +328,28 @@ isolation(Path)
 	{_, Headers, _} = req("GET", Path),
 	Names = ["cross-origin-opener-policy", "cross-origin-embedder-policy", "cross-origin-resource-policy"],
 	[header(Name, Headers) || Name <- Names]
+.
+
+%% ---------------------------------------------------------------------
+%% Permissions-Policy
+%% ---------------------------------------------------------------------
+
+permissions()
+->
+	?assertEqual([], permissions("/t/x")),
+	%% Every form a feature's value can take.
+	Policy = <<"camera=(), microphone=self,fullscreen=*, usb=( self );report-to=main, midi=(self \"https://a.test\")">>,
+	ok = twbs:reconfigure(#{permissions_policy => Policy}),
+	?assertEqual([Policy], permissions("/t/x")),
+	?assertEqual([Policy], permissions("/nope")),
+	%% A handler's own value wins, and isn't sent twice.
+	?assertEqual([<<"camera=(self)">>], permissions("/t/camera"))
+.
+
+permissions(Path)
+->
+	{_, Headers, _} = req("GET", Path),
+	[Policy || {<<"permissions-policy">>, Policy} <- Headers]
 .
 
 %% ---------------------------------------------------------------------

@@ -13,9 +13,9 @@ handler modules you write. It also comes with:
 - **Routing**: path parameters (`/users/:id`), virtual hosts, and
   middleware for your own steps in the request pipeline.
 - **Security**: bearer-token auth, CORS, security headers, Content
-  Security Policy, cross-origin isolation, HSTS, rate limits (failed
-  logins included), per-client connection limits, and support for running
-  behind a reverse proxy.
+  Security Policy, Permissions Policy, cross-origin isolation, HSTS, rate
+  limits (failed logins included), per-client connection limits, and
+  support for running behind a reverse proxy.
 - **Web apps**: cookies, signed cookie sessions, and CSRF protection.
 - **Streaming**: chunked responses, Server-Sent Events, WebSockets, and
   large uploads written to disk, with `multipart/form-data` parsing.
@@ -415,6 +415,23 @@ frame, unless the policy has its own `frame-ancestors` or
 `Content-Security-Policy` replaces the policy for that answer, and `/docs`
 always has its own, which lets Swagger UI run.
 
+### Permissions Policy
+
+The `permissions_policy` option turns off browser features your site
+doesn't use, so neither a script that got into a page nor a frame in it
+can ask for them:
+
+```erlang
+twbs:start(#{permissions_policy => "camera=(), microphone=(), geolocation=(self)"}).
+```
+
+`()` allows nobody, `(self)` only your own pages, and
+`(self "https://maps.example")` that site's frames too. Features you don't
+name keep the browser's default. twbs checks the syntax at start, because
+browsers ignore the whole header when one part is malformed, but not the
+features' names, which differ between browsers. A handler that sends its
+own `Permissions-Policy` replaces it for that answer.
+
 ### Cross-origin isolation
 
 Three options keep other sites apart from yours in the browser. They are
@@ -556,6 +573,7 @@ go in `config/sys.config`.
 | `security_headers` | `true` | nosniff, frame options, referrer policy |
 | `csp` | `false` | Content-Security-Policy: `"default-src 'self'"`, or `{report_only, Policy}` to try one out |
 | `coop`, `coep`, `corp` | `false` | cross-origin isolation, e.g. `coop => same_origin`; see [above](#cross-origin-isolation) |
+| `permissions_policy` | `false` | Permissions-Policy: `"camera=(), geolocation=(self)"` |
 | `hsts` | `false` | Strict-Transport-Security max-age, in seconds |
 | `compress` | `true` | gzip handler answers of 1 KB or more in a text type |
 | `trusted_proxies` | `[]` | proxies whose X-Forwarded-For/-Proto are believed |

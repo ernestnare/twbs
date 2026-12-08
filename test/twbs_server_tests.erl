@@ -32,6 +32,20 @@ options_test()
 	%% A value of one of the other two isn't good enough.
 	BadIsolation = [{coop, true}, {coop, require_corp}, {coep, same_origin}, {corp, "same-origin"}],
 	[?assertEqual({error, {bad_option, Key}}, twbs:start(#{Key => Value})) || {Key, Value} <- BadIsolation],
+	BadPermissions = [
+		yes,
+		"",
+		"camera",
+		"camera 'none'",
+		"camera=none",
+		"camera=(),",
+		"camera=(); microphone=()",
+		"camera=(); microphone=self",
+		"camera=(https://a.test)",
+		"camera=()\r\nX: y"],
+	BadPermission = {error, {bad_option, permissions_policy}},
+	[?assertEqual({Policy, BadPermission}, {Policy, twbs:start(#{permissions_policy => Policy})})
+		|| Policy <- BadPermissions],
 	Missing = #{certfile => "nope.pem", keyfile => "nope.pem"},
 	?assertMatch({error, {file_not_found, certfile, _}}, twbs:start(#{https => Missing})),
 	?assertEqual(undefined, whereis(twbs))

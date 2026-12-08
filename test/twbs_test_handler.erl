@@ -12,6 +12,7 @@
 handle(#{path_info := [<<"crash">>]}) -> error(boom);
 handle(#{path_info := [<<"csp">>]}) -> {200, [{"content-security-policy", "img-src *"}], <<"ok">>};
 handle(#{path_info := [<<"shared">>]}) -> {200, [{"cross-origin-resource-policy", "cross-origin"}], <<"ok">>};
+handle(#{path_info := [<<"camera">>]}) -> {200, [{"permissions-policy", "camera=(self)"}], <<"ok">>};
 handle(#{path_info := [<<"frame">>]}) -> {200, [{"X-Frame-Options", "SAMEORIGIN"}], <<"ok">>};
 handle(#{path_info := [<<"slow">>]})
 ->

@@ -138,6 +138,12 @@ corp     => same_origin | same_site | cross_origin
                              may embed what this server sends
                              (default false: not sent)
                              For all three a handler's own value wins
+permissions_policy => "camera=(), microphone=(), geolocation=(self)"
+                             Permissions-Policy on every response: which
+                             browser features pages, and frames in them,
+                             may use. () is nobody, (self) only your own
+                             pages (a handler's own value wins; default
+                             false: not sent)
 hsts     => 31536000         Strict-Transport-Security max-age over
                              HTTPS (default false: off, as a self-signed
                              localhost certificate and HSTS don't mix)
@@ -395,6 +401,7 @@ every open connection.
 	coop => same_origin | same_origin_allow_popups | noopener_allow_popups | false,
 	coep => require_corp | credentialless | false,
 	corp => same_origin | same_site | cross_origin | false,
+	permissions_policy => iodata() | false,
 	hsts => non_neg_integer() | false,
 	trusted_proxies => [inet:ip_address() | {inet:ip_address(), non_neg_integer()}],
 	rate_limit => #{requests => pos_integer(), per => pos_integer(), auth_failures => pos_integer()} | false,
@@ -737,6 +744,7 @@ options(Opts)
 		coop => false,
 		coep => false,
 		corp => false,
+		permissions_policy => false,
 		hsts => false,
 		trusted_proxies => [],
 		rate_limit => false,
@@ -815,6 +823,7 @@ check_option(coop, Value, _Opts)
 ;
 check_option(coep, Value, _Opts) -> isolation_option(coep, Value, [require_corp, credentialless]);
 check_option(corp, Value, _Opts) -> isolation_option(corp, Value, [same_origin, same_site, cross_origin]);
+check_option(permissions_policy, Policy, _Opts) -> permissions_options(Policy);
 check_option(hsts, false, _Opts) -> {ok, false};
 check_option(hsts, MaxAge, _Opts) when is_integer(MaxAge), MaxAge >= 0 -> {ok, MaxAge};
 check_option(trusted_proxies, Proxies, _Opts) when is_list(Proxies) -> proxy_options(Proxies, []);
@@ -1109,23 +1118,24 @@ origin_key(Origin) -> twbs_text:lower(unicode:characters_to_binary(Origin)).
 csp_options(false, _On) -> {ok, false};
 csp_options({report_only, Policy}, _On)
 ->
-	case csp_policy(Policy) of
+	case header_text(Policy) of
 		error -> {error, {bad_option, csp}};
 		Text -> {ok, {report_only, Text}}
 	end
 ;
 csp_options(Policy, On)
 ->
-	case csp_policy(Policy) of
+	case header_text(Policy) of
 		error -> {error, {bad_option, csp}};
 		Text -> {ok, csp_framing(Text, On)}
 	end
 .
 
-%% Printable ASCII only: a line break would end the header.
-csp_policy(Policy) when is_list(Policy); is_binary(Policy)
+%% An option's text for a header, or error. Printable ASCII only: a line
+%% break would end the header.
+header_text(Value) when is_list(Value); is_binary(Value)
 ->
-	try twbs_text:trim(Policy) of
+	try twbs_text:trim(Value) of
 		<<>> -> error;
 		Text
 		->
@@ -1137,7 +1147,7 @@ csp_policy(Policy) when is_list(Policy); is_binary(Policy)
 		error:badarg -> error
 	end
 ;
-csp_policy(_Policy) -> error.
+header_text(_Value) -> error.
 
 printable(Char) -> Char >= 32 andalso Char =< 126.
 
@@ -1152,6 +1162,20 @@ csp_framing(Policy, true)
 .
 
 is_framing(Directive) -> hd(binary:split(twbs_text:trim(Directive), <<" ">>)) =:= <<"frame-ancestors">>.
+
+%% Browsers ignore the whole header when one part of it is malformed, such
+%% as camera 'none' from the older Feature-Policy, so each part is checked.
+permissions_options(false) -> {ok, false};
+permissions_options(Policy)
+->
+	Text = header_text(Policy),
+	case Text =/= error andalso lists:all(fun is_permission/1, binary:split(Text, <<",">>, [global])) of
+		true -> {ok, Text};
+		false -> {error, {bad_option, permissions_policy}}
+	end
+.
+
+is_permission(Part) -> re:run(twbs_text:trim(Part), ?PERMISSION, [{capture, none}]) =:= match.
 
 %% The header's value for one of the Allowed atoms: same_origin is sent as
 %% same-origin.
@@ -1675,8 +1699,8 @@ ssl_options(Tls = #{certfile := CertFile, keyfile := KeyFile})
 context(Scheme, Opts)
 ->
 	Keys = [
-		docroot, openapi, validate, max_connections, auth, cors, limits, security_headers, csp, coop, coep, corp, hsts,
-		trusted_proxies, rate_limit, compress, health, metrics, validate_responses, upload_dir, middleware,
+		docroot, openapi, validate, max_connections, auth, cors, limits, security_headers, csp, coop, coep, corp,
+		permissions_policy, hsts, trusted_proxies, rate_limit, compress, health, metrics, validate_responses, upload_dir, middleware,
 		cache_control, file_cache],
 	Hosts = maps:map(fun without_routes/2, maps:get(hosts, Opts)),
 	Shared0 = (maps:with(Keys, Opts))#{hosts => Hosts},
