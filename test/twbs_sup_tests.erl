@@ -70,12 +70,24 @@ application_test()
 	try
 		?assertMatch({401, _, _}, req("GET", "/api/users")),
 		?assertMatch({200, _, _}, req("GET", "/api/users", [{"Authorization", "Bearer app-token"}])),
-		?assertMatch({200, _, _}, req("GET", "/demo/time"))
+		?assertMatch({200, _, _}, req("GET", "/demo/time")),
+		%% Every option is read from the environment: a bad value is noticed.
+		[?assertEqual({error, {bad_option, Key}}, reload_with(Key, bad)) || Key <- [file_cache, csp, hsts, compress]],
+		?assertEqual(ok, reload_with(file_cache, 0))
 	after
 		ok = application:stop(twbs),
 		ok = application:unload(twbs)
 	end,
 	?assertEqual(undefined, whereis(twbs_sup))
+.
+
+%% twbs_app:reload() with one more setting, which is taken out again after.
+reload_with(Key, Value)
+->
+	ok = application:set_env(twbs, Key, Value),
+	Result = twbs_app:reload(),
+	ok = application:unset_env(twbs, Key),
+	Result
 .
 
 https_test()

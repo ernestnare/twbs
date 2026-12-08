@@ -23,11 +23,10 @@ users_file.
 %% For the tests.
 -export([anchor_paths/2]).
 
--define(KEYS, [
-	port, docroot, https, redirect, routes, openapi, validate, max_connections,
-	ip, auth, cors, access_log, limits, security_headers, hsts, trusted_proxies,
-	rate_limit, compress, health, metrics, validate_responses, upload_dir, acceptors, middleware,
-	secret, session, csrf, log_format, cache_control, hosts, users_file]).
+-include("../include/twbs.hrl").
+
+%% Every twbs option, and users_api's file.
+-define(KEYS, [users_file | ?OPTION_ORDER]).
 
 -doc false.
 -spec start(application:start_type(), term()) -> {ok, pid()} | {error, term()}.
