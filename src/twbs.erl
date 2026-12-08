@@ -123,6 +123,21 @@ csp      => "default-src 'self'; img-src 'self' data:"
                              policy replaces this one, and /docs has
                              its own (default false: frame-ancestors
                              'none' alone, from security_headers)
+coop     => same_origin | same_origin_allow_popups | noopener_allow_popups
+                             Cross-Origin-Opener-Policy: cuts the link
+                             between your pages and windows of other
+                             sites (default false: not sent)
+coep     => require_corp | credentialless
+                             Cross-Origin-Embedder-Policy: what pages
+                             load from other sites must allow it, or is
+                             loaded without cookies. With coop =>
+                             same_origin it gives them SharedArrayBuffer
+                             (default false: not sent)
+corp     => same_origin | same_site | cross_origin
+                             Cross-Origin-Resource-Policy: which sites
+                             may embed what this server sends
+                             (default false: not sent)
+                             For all three a handler's own value wins
 hsts     => 31536000         Strict-Transport-Security max-age over
                              HTTPS (default false: off, as a self-signed
                              localhost certificate and HSTS don't mix)
@@ -377,6 +392,9 @@ every open connection.
 	limits => #{atom() => pos_integer()},
 	security_headers => boolean(),
 	csp => iodata() | {report_only, iodata()} | false,
+	coop => same_origin | same_origin_allow_popups | noopener_allow_popups | false,
+	coep => require_corp | credentialless | false,
+	corp => same_origin | same_site | cross_origin | false,
 	hsts => non_neg_integer() | false,
 	trusted_proxies => [inet:ip_address() | {inet:ip_address(), non_neg_integer()}],
 	rate_limit => #{requests => pos_integer(), per => pos_integer(), auth_failures => pos_integer()} | false,
@@ -716,6 +734,9 @@ options(Opts)
 		limits => #{},
 		security_headers => true,
 		csp => false,
+		coop => false,
+		coep => false,
+		corp => false,
 		hsts => false,
 		trusted_proxies => [],
 		rate_limit => false,
@@ -788,6 +809,12 @@ check_option(access_log, File, _Opts) when is_list(File); is_binary(File) -> {ok
 check_option(limits, Limits, _Opts) when is_map(Limits) -> limits_options(Limits);
 check_option(security_headers, On, _Opts) when is_boolean(On) -> {ok, On};
 check_option(csp, Csp, #{security_headers := On}) -> csp_options(Csp, On);
+check_option(coop, Value, _Opts)
+->
+	isolation_option(coop, Value, [same_origin, same_origin_allow_popups, noopener_allow_popups])
+;
+check_option(coep, Value, _Opts) -> isolation_option(coep, Value, [require_corp, credentialless]);
+check_option(corp, Value, _Opts) -> isolation_option(corp, Value, [same_origin, same_site, cross_origin]);
 check_option(hsts, false, _Opts) -> {ok, false};
 check_option(hsts, MaxAge, _Opts) when is_integer(MaxAge), MaxAge >= 0 -> {ok, MaxAge};
 check_option(trusted_proxies, Proxies, _Opts) when is_list(Proxies) -> proxy_options(Proxies, []);
@@ -1125,6 +1152,17 @@ csp_framing(Policy, true)
 .
 
 is_framing(Directive) -> hd(binary:split(twbs_text:trim(Directive), <<" ">>)) =:= <<"frame-ancestors">>.
+
+%% The header's value for one of the Allowed atoms: same_origin is sent as
+%% same-origin.
+isolation_option(_Key, false, _Allowed) -> {ok, false};
+isolation_option(Key, Value, Allowed)
+->
+	case lists:member(Value, Allowed) of
+		true -> {ok, binary:replace(atom_to_binary(Value), <<"_">>, <<"-">>, [global])};
+		false -> {error, {bad_option, Key}}
+	end
+.
 
 %% The info block of /openapi.json, with the text turned into binaries so
 %% the json encoder writes strings.
@@ -1637,7 +1675,7 @@ ssl_options(Tls = #{certfile := CertFile, keyfile := KeyFile})
 context(Scheme, Opts)
 ->
 	Keys = [
-		docroot, openapi, validate, max_connections, auth, cors, limits, security_headers, csp, hsts,
+		docroot, openapi, validate, max_connections, auth, cors, limits, security_headers, csp, coop, coep, corp, hsts,
 		trusted_proxies, rate_limit, compress, health, metrics, validate_responses, upload_dir, middleware,
 		cache_control, file_cache],
 	Hosts = maps:map(fun without_routes/2, maps:get(hosts, Opts)),

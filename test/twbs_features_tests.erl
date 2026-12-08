@@ -35,6 +35,7 @@ features_test_()
 		{"static file lookups cached for file_cache ms", ?_test(file_cache())},
 		{"virtual hosts", ?_test(virtual_hosts())},
 		{"Content-Security-Policy", ?_test(with(#{csp => "default-src 'self'"}, fun csp/0))},
+		{"cross-origin isolation headers", ?_test(with(#{}, fun isolation/0))},
 		{"options changed while running", ?_test(with(#{}, fun reconfigure/0))},
 		{"JSON access log", ?_test(json_log())},
 		{"refused connections reported", ?_test(with(client_options(), fun refused_event/0))},
@@ -299,6 +300,33 @@ docs_policy()
 	Policy = header("content-security-policy", Headers),
 	?assertNotEqual(nomatch, binary:match(Policy, <<"'sha256-", Hash/binary, "'">>)),
 	?assertNotEqual(nomatch, binary:match(Policy, <<"frame-ancestors 'none'">>))
+.
+
+%% ---------------------------------------------------------------------
+%% Cross-origin isolation: coop, coep and corp
+%% ---------------------------------------------------------------------
+
+isolation()
+->
+	?assertEqual([undefined, undefined, undefined], isolation("/t/x")),
+	ok = twbs:reconfigure(#{coop => same_origin_allow_popups, corp => same_site}),
+	?assertEqual([<<"same-origin-allow-popups">>, undefined, <<"same-site">>], isolation("/t/x")),
+	%% They don't depend on security_headers, and errors have them too.
+	ok = twbs:reconfigure(#{coop => same_origin, coep => require_corp, security_headers => false}),
+	All = [<<"same-origin">>, <<"require-corp">>, <<"same-site">>],
+	?assertEqual(All, isolation("/t/x")),
+	?assertEqual(All, isolation("/nope")),
+	%% A handler's own value wins, and isn't sent twice.
+	{200, Headers, _} = req("GET", "/t/shared"),
+	?assertEqual([<<"cross-origin">>], [Value || {<<"cross-origin-resource-policy">>, Value} <- Headers])
+.
+
+%% The values of the three headers, undefined for one that isn't sent.
+isolation(Path)
+->
+	{_, Headers, _} = req("GET", Path),
+	Names = ["cross-origin-opener-policy", "cross-origin-embedder-policy", "cross-origin-resource-policy"],
+	[header(Name, Headers) || Name <- Names]
 .
 
 %% ---------------------------------------------------------------------

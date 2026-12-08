@@ -190,9 +190,10 @@ latest(Key, Ctx)
 	end
 .
 
-%% The security headers, the Content-Security-Policy, and HSTS over HTTPS
-%% when it is on, added to every response unless the handler set the same
-%% header itself. A context from before a code upgrade has no csp.
+%% The security headers, the Content-Security-Policy, the isolation headers,
+%% and HSTS over HTTPS when it is on, added to every response unless the
+%% handler set the same header itself. A context from before a code upgrade
+%% may have no csp, coop, coep or corp.
 secure({Status, Headers, Body}, #{scheme := Scheme}, Ctx = #{security_headers := On, hsts := Hsts})
 ->
 	Present = [header_key(Name) || {Name, _} <- Headers],
@@ -200,7 +201,7 @@ secure({Status, Headers, Body}, #{scheme := Scheme}, Ctx = #{security_headers :=
 		true -> [];
 		false -> csp_headers(maps:get(csp, Ctx, false), On)
 	end,
-	Wanted = security_headers(On) ++ Csp ++ hsts_header(Scheme, Hsts),
+	Wanted = security_headers(On) ++ Csp ++ isolation_headers(Ctx) ++ hsts_header(Scheme, Hsts),
 	{Status, Headers ++ [Header || Header = {Name, _} <- Wanted, not lists:member(header_key(Name), Present)], Body}
 .
 
@@ -214,6 +215,11 @@ csp_headers({report_only, Policy}, On)
 	[{"Content-Security-Policy-Report-Only", Policy} | csp_headers(false, On)]
 ;
 csp_headers(Policy, _On) -> [{"Content-Security-Policy", Policy}].
+
+isolation_headers(Ctx)
+->
+	[{Name, Value} || {Key, Name} <- ?ISOLATION_HEADERS, Value <- [maps:get(Key, Ctx, false)], Value =/= false]
+.
 
 hsts_header(https, Age) when is_integer(Age) -> [{"Strict-Transport-Security", "max-age=" ++ integer_to_list(Age)}];
 hsts_header(_Scheme, _Hsts) -> [].

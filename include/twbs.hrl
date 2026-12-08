@@ -23,7 +23,7 @@
 -define(ACCESS, #{domain => [twbs, access]}).
 -define(OPTION_ORDER, [
 	https, docroot, port, redirect, routes, openapi, validate, max_connections,
-	ip, auth, cors, access_log, limits, security_headers, csp, hsts,
+	ip, auth, cors, access_log, limits, security_headers, csp, coop, coep, corp, hsts,
 	trusted_proxies, rate_limit, compress, health, metrics, validate_responses, upload_dir, acceptors,
 	middleware, secret, session, csrf, log_format, cache_control, hosts, file_cache]).
 %% backlog: connections the system holds for an acceptor to pick up. The
@@ -53,6 +53,11 @@
 %% In every Content-Security-Policy with security_headers on, unless the
 %% policy has a frame-ancestors of its own.
 -define(NO_FRAMING, "frame-ancestors 'none'").
+%% The options that isolate pages from other sites, and their headers.
+-define(ISOLATION_HEADERS, [
+	{coop, "Cross-Origin-Opener-Policy"},
+	{coep, "Cross-Origin-Embedder-Policy"},
+	{corp, "Cross-Origin-Resource-Policy"}]).
 -define(CALL_TIMEOUT, 5000).
 -define(ROUTES, twbs_routes).
 -define(CONNS, twbs_connections).

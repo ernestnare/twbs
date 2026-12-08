@@ -29,6 +29,9 @@ options_test()
 	?assertEqual({error, {bad_option, hsts}}, twbs:start(#{hsts => yes})),
 	BadPolicies = [yes, "", " ", "default-src 'self'\r\nX: y", [8217], {report_only, ""}, {report, "img-src *"}],
 	[?assertEqual({error, {bad_option, csp}}, twbs:start(#{csp => Policy})) || Policy <- BadPolicies],
+	%% A value of one of the other two isn't good enough.
+	BadIsolation = [{coop, true}, {coop, require_corp}, {coep, same_origin}, {corp, "same-origin"}],
+	[?assertEqual({error, {bad_option, Key}}, twbs:start(#{Key => Value})) || {Key, Value} <- BadIsolation],
 	Missing = #{certfile => "nope.pem", keyfile => "nope.pem"},
 	?assertMatch({error, {file_not_found, certfile, _}}, twbs:start(#{https => Missing})),
 	?assertEqual(undefined, whereis(twbs))

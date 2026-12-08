@@ -13,8 +13,9 @@ handler modules you write. It also comes with:
 - **Routing**: path parameters (`/users/:id`), virtual hosts, and
   middleware for your own steps in the request pipeline.
 - **Security**: bearer-token auth, CORS, security headers, Content
-  Security Policy, HSTS, rate limits (failed logins included), per-client
-  connection limits, and support for running behind a reverse proxy.
+  Security Policy, cross-origin isolation, HSTS, rate limits (failed
+  logins included), per-client connection limits, and support for running
+  behind a reverse proxy.
 - **Web apps**: cookies, signed cookie sessions, and CSRF protection.
 - **Streaming**: chunked responses, Server-Sent Events, WebSockets, and
   large uploads written to disk, with `multipart/form-data` parsing.
@@ -414,6 +415,30 @@ frame, unless the policy has its own `frame-ancestors` or
 `Content-Security-Policy` replaces the policy for that answer, and `/docs`
 always has its own, which lets Swagger UI run.
 
+### Cross-origin isolation
+
+Three options keep other sites apart from yours in the browser. They are
+off by default, because each can break something a site relies on:
+
+| Option | Header | Values | Can break |
+|---|---|---|---|
+| `coop` | Cross-Origin-Opener-Policy | `same_origin`, `same_origin_allow_popups`, `noopener_allow_popups` | sign-in and payment popups that report back to the page |
+| `corp` | Cross-Origin-Resource-Policy | `same_origin`, `same_site`, `cross_origin` | other sites that embed your images or scripts |
+| `coep` | Cross-Origin-Embedder-Policy | `require_corp`, `credentialless` | images, scripts and frames from other sites |
+
+Most sites can use the first two:
+
+```erlang
+twbs:start(#{coop => same_origin, corp => same_origin}).
+```
+
+Add `coep => require_corp` only for pages that need `SharedArrayBuffer`,
+such as WebAssembly with threads. Together with `coop => same_origin` it
+makes them cross-origin isolated, over HTTPS or on localhost;
+`crossOriginIsolated` in the browser's console is then `true`. The headers
+go on every response, and a handler that sends one of them itself replaces
+it for that answer.
+
 ### Middleware
 
 Your own steps in the pipeline, for example tracing, your own auth, or
@@ -530,6 +555,7 @@ go in `config/sys.config`.
 | `validate_responses` | `false` | log answers that don't match OpenAPI |
 | `security_headers` | `true` | nosniff, frame options, referrer policy |
 | `csp` | `false` | Content-Security-Policy: `"default-src 'self'"`, or `{report_only, Policy}` to try one out |
+| `coop`, `coep`, `corp` | `false` | cross-origin isolation, e.g. `coop => same_origin`; see [above](#cross-origin-isolation) |
 | `hsts` | `false` | Strict-Transport-Security max-age, in seconds |
 | `compress` | `true` | gzip handler answers of 1 KB or more in a text type |
 | `trusted_proxies` | `[]` | proxies whose X-Forwarded-For/-Proto are believed |
