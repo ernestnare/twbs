@@ -112,6 +112,17 @@ limits   => #{max_body => 1048576,        bytes in a request body
 security_headers => true     nosniff, X-Frame-Options, frame-ancestors
                              and Referrer-Policy on every response
                              (a handler's own value wins)
+csp      => "default-src 'self'; img-src 'self' data:"
+                             Content-Security-Policy on every response:
+                             what pages may load and run, and from
+                             where. frame-ancestors 'none' is added if
+                             security_headers is on and the policy has
+                             no frame-ancestors. {report_only, Policy}
+                             blocks nothing: the browser's console shows
+                             what Policy would block. A handler's own
+                             policy replaces this one, and /docs has
+                             its own (default false: frame-ancestors
+                             'none' alone, from security_headers)
 hsts     => 31536000         Strict-Transport-Security max-age over
                              HTTPS (default false: off, as a self-signed
                              localhost certificate and HSTS don't mix)
@@ -365,6 +376,7 @@ every open connection.
 	access_log => file:filename_all() | false,
 	limits => #{atom() => pos_integer()},
 	security_headers => boolean(),
+	csp => iodata() | {report_only, iodata()} | false,
 	hsts => non_neg_integer() | false,
 	trusted_proxies => [inet:ip_address() | {inet:ip_address(), non_neg_integer()}],
 	rate_limit => #{requests => pos_integer(), per => pos_integer(), auth_failures => pos_integer()} | false,
@@ -703,6 +715,7 @@ options(Opts)
 		access_log => false,
 		limits => #{},
 		security_headers => true,
+		csp => false,
 		hsts => false,
 		trusted_proxies => [],
 		rate_limit => false,
@@ -774,6 +787,7 @@ check_option(access_log, false, _Opts) -> {ok, false};
 check_option(access_log, File, _Opts) when is_list(File); is_binary(File) -> {ok, filename:absname(File)};
 check_option(limits, Limits, _Opts) when is_map(Limits) -> limits_options(Limits);
 check_option(security_headers, On, _Opts) when is_boolean(On) -> {ok, On};
+check_option(csp, Csp, #{security_headers := On}) -> csp_options(Csp, On);
 check_option(hsts, false, _Opts) -> {ok, false};
 check_option(hsts, MaxAge, _Opts) when is_integer(MaxAge), MaxAge >= 0 -> {ok, MaxAge};
 check_option(trusted_proxies, Proxies, _Opts) when is_list(Proxies) -> proxy_options(Proxies, []);
@@ -1062,6 +1076,55 @@ cors_values(Cors = #{origins := Origins, max_age := MaxAge}) when is_integer(Max
 cors_values(_Cors) -> {error, {bad_option, cors}}.
 
 origin_key(Origin) -> twbs_text:lower(unicode:characters_to_binary(Origin)).
+
+%% The policy as a binary, ready to send. One that is only reported goes
+%% out next to the usual frame-ancestors, so it needs none added.
+csp_options(false, _On) -> {ok, false};
+csp_options({report_only, Policy}, _On)
+->
+	case csp_policy(Policy) of
+		error -> {error, {bad_option, csp}};
+		Text -> {ok, {report_only, Text}}
+	end
+;
+csp_options(Policy, On)
+->
+	case csp_policy(Policy) of
+		error -> {error, {bad_option, csp}};
+		Text -> {ok, csp_framing(Text, On)}
+	end
+.
+
+%% Printable ASCII only: a line break would end the header.
+csp_policy(Policy) when is_list(Policy); is_binary(Policy)
+->
+	try twbs_text:trim(Policy) of
+		<<>> -> error;
+		Text
+		->
+			case lists:all(fun printable/1, binary_to_list(Text)) of
+				true -> Text;
+				false -> error
+			end
+	catch
+		error:badarg -> error
+	end
+;
+csp_policy(_Policy) -> error.
+
+printable(Char) -> Char >= 32 andalso Char =< 126.
+
+csp_framing(Policy, false) -> Policy;
+csp_framing(Policy, true)
+->
+	Directives = binary:split(twbs_text:lower(Policy), [<<";">>, <<",">>], [global]),
+	case lists:any(fun is_framing/1, Directives) of
+		true -> Policy;
+		false -> <<Policy/binary, "; ", ?NO_FRAMING>>
+	end
+.
+
+is_framing(Directive) -> hd(binary:split(twbs_text:trim(Directive), <<" ">>)) =:= <<"frame-ancestors">>.
 
 %% The info block of /openapi.json, with the text turned into binaries so
 %% the json encoder writes strings.
@@ -1574,7 +1637,7 @@ ssl_options(Tls = #{certfile := CertFile, keyfile := KeyFile})
 context(Scheme, Opts)
 ->
 	Keys = [
-		docroot, openapi, validate, max_connections, auth, cors, limits, security_headers, hsts,
+		docroot, openapi, validate, max_connections, auth, cors, limits, security_headers, csp, hsts,
 		trusted_proxies, rate_limit, compress, health, metrics, validate_responses, upload_dir, middleware,
 		cache_control, file_cache],
 	Hosts = maps:map(fun without_routes/2, maps:get(hosts, Opts)),

@@ -23,7 +23,7 @@
 -define(ACCESS, #{domain => [twbs, access]}).
 -define(OPTION_ORDER, [
 	https, docroot, port, redirect, routes, openapi, validate, max_connections,
-	ip, auth, cors, access_log, limits, security_headers, hsts,
+	ip, auth, cors, access_log, limits, security_headers, csp, hsts,
 	trusted_proxies, rate_limit, compress, health, metrics, validate_responses, upload_dir, acceptors,
 	middleware, secret, session, csrf, log_format, cache_control, hosts, file_cache]).
 %% backlog: connections the system holds for an acceptor to pick up. The
@@ -49,8 +49,10 @@
 -define(SECURITY_HEADERS, [
 	{"X-Content-Type-Options", "nosniff"},
 	{"X-Frame-Options", "DENY"},
-	{"Content-Security-Policy", "frame-ancestors 'none'"},
 	{"Referrer-Policy", "strict-origin-when-cross-origin"}]).
+%% In every Content-Security-Policy with security_headers on, unless the
+%% policy has a frame-ancestors of its own.
+-define(NO_FRAMING, "frame-ancestors 'none'").
 -define(CALL_TIMEOUT, 5000).
 -define(ROUTES, twbs_routes).
 -define(CONNS, twbs_connections).

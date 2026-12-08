@@ -27,6 +27,8 @@ options_test()
 	?assertEqual({error, {unknown_limit, max_bdy}}, twbs:start(#{limits => #{max_bdy => 1}})),
 	?assertEqual({error, {bad_limit, max_body}}, twbs:start(#{limits => #{max_body => 0}})),
 	?assertEqual({error, {bad_option, hsts}}, twbs:start(#{hsts => yes})),
+	BadPolicies = [yes, "", " ", "default-src 'self'\r\nX: y", [8217], {report_only, ""}, {report, "img-src *"}],
+	[?assertEqual({error, {bad_option, csp}}, twbs:start(#{csp => Policy})) || Policy <- BadPolicies],
 	Missing = #{certfile => "nope.pem", keyfile => "nope.pem"},
 	?assertMatch({error, {file_not_found, certfile, _}}, twbs:start(#{https => Missing})),
 	?assertEqual(undefined, whereis(twbs))

@@ -11,6 +11,9 @@ Part of twbs, not for use on its own; see `twbs`.
 
 -include("../include/twbs.hrl").
 
+%% The script on /docs that starts Swagger UI.
+-define(SWAGGER_START, "SwaggerUIBundle({url: \"/openapi.json\", dom_id: \"#ui\"});").
+
 %% ---------------------------------------------------------------------
 %% OpenAPI: /openapi.json and /docs come before routes and static files
 %% ---------------------------------------------------------------------
@@ -44,7 +47,11 @@ builtin_page(spec, Ctx = #{openapi := Info, auth := Auth})
 	Spec = openapi_spec(Info, Auth, maps:get(host, Ctx, default)),
 	{200, [{"Content-Type", "application/json"}], iolist_to_binary(json:encode(Spec))}
 ;
-builtin_page(docs, #{openapi := Info}) -> {200, [{"Content-Type", "text/html; charset=utf-8"}], docs_page(Info)}.
+builtin_page(docs, #{openapi := Info, security_headers := On})
+->
+	Headers = [{"Content-Type", "text/html; charset=utf-8"}, {"Content-Security-Policy", docs_policy(On)}],
+	{200, Headers, docs_page(Info)}
+.
 
 %% Built from the routes on every request, so it always matches what is
 %% routed right now. Paths under an auth prefix are marked as needing a
@@ -138,6 +145,16 @@ merge_components(A, B) -> maps:merge_with(fun merge_kind/3, A, B).
 
 merge_kind(_Kind, A, B) -> maps:merge(A, B).
 
+%% /docs has a policy of its own, as one for the site (the csp option) would
+%% rarely allow Swagger UI: only the script from the CDN and the one that
+%% starts it may run.
+docs_policy(On)
+->
+	Hash = base64:encode(crypto:hash(sha256, ?SWAGGER_START)),
+	Scripts = ["script-src ", ?SWAGGER_UI, "/swagger-ui-bundle.js 'sha256-", Hash, "'"],
+	iolist_to_binary([Scripts, "; object-src 'none'; base-uri 'none'", [["; ", ?NO_FRAMING] || On]])
+.
+
 docs_page(#{title := Title})
 ->
 	iolist_to_binary([
@@ -149,7 +166,7 @@ docs_page(#{title := Title})
 		"</head>\n<body>\n<div id=\"ui\"></div>\n",
 		"<script src=\"", ?SWAGGER_UI, "/swagger-ui-bundle.js\"",
 		" integrity=\"", ?SWAGGER_JS_HASH, "\" crossorigin=\"anonymous\"></script>\n",
-		"<script>SwaggerUIBundle({url: \"/openapi.json\", dom_id: \"#ui\"});</script>\n",
+		"<script>", ?SWAGGER_START, "</script>\n",
 		"</body>\n</html>\n"])
 .
 

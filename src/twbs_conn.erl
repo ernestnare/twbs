@@ -190,18 +190,30 @@ latest(Key, Ctx)
 	end
 .
 
-%% The security headers, and HSTS over HTTPS when it is on, added to every
-%% response unless the handler set the same header itself.
-secure(Response, _Req, #{security_headers := false, hsts := false}) -> Response;
-secure({Status, Headers, Body}, #{scheme := Scheme}, #{security_headers := On, hsts := Hsts})
+%% The security headers, the Content-Security-Policy, and HSTS over HTTPS
+%% when it is on, added to every response unless the handler set the same
+%% header itself. A context from before a code upgrade has no csp.
+secure({Status, Headers, Body}, #{scheme := Scheme}, Ctx = #{security_headers := On, hsts := Hsts})
 ->
-	Wanted = security_headers(On) ++ hsts_header(Scheme, Hsts),
 	Present = [header_key(Name) || {Name, _} <- Headers],
+	Csp = case lists:member(<<"content-security-policy">>, Present) of
+		true -> [];
+		false -> csp_headers(maps:get(csp, Ctx, false), On)
+	end,
+	Wanted = security_headers(On) ++ Csp ++ hsts_header(Scheme, Hsts),
 	{Status, Headers ++ [Header || Header = {Name, _} <- Wanted, not lists:member(header_key(Name), Present)], Body}
 .
 
 security_headers(true) -> ?SECURITY_HEADERS;
 security_headers(false) -> [].
+
+csp_headers(false, true) -> [{"Content-Security-Policy", ?NO_FRAMING}];
+csp_headers(false, false) -> [];
+csp_headers({report_only, Policy}, On)
+->
+	[{"Content-Security-Policy-Report-Only", Policy} | csp_headers(false, On)]
+;
+csp_headers(Policy, _On) -> [{"Content-Security-Policy", Policy}].
 
 hsts_header(https, Age) when is_integer(Age) -> [{"Strict-Transport-Security", "max-age=" ++ integer_to_list(Age)}];
 hsts_header(_Scheme, _Hsts) -> [].

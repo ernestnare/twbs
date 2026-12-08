@@ -34,6 +34,7 @@ features_test_()
 		{"Cache-Control rules for static files", ?_test(cache_rules())},
 		{"static file lookups cached for file_cache ms", ?_test(file_cache())},
 		{"virtual hosts", ?_test(virtual_hosts())},
+		{"Content-Security-Policy", ?_test(with(#{csp => "default-src 'self'"}, fun csp/0))},
 		{"options changed while running", ?_test(with(#{}, fun reconfigure/0))},
 		{"JSON access log", ?_test(json_log())},
 		{"refused connections reported", ?_test(with(client_options(), fun refused_event/0))},
@@ -252,6 +253,52 @@ metrics_auth()
 ->
 	?assertMatch({401, _, _}, req("GET", "/metrics")),
 	?assertMatch({200, _, _}, req("GET", "/metrics", [?SECRET]))
+.
+
+%% ---------------------------------------------------------------------
+%% Content-Security-Policy
+%% ---------------------------------------------------------------------
+
+csp()
+->
+	Full = <<"default-src 'self'; frame-ancestors 'none'">>,
+	?assertEqual({[Full], []}, policies("/t/x")),
+	?assertEqual({[Full], []}, policies("/nope")),
+	%% A handler's own policy replaces it, and /docs has one for Swagger UI.
+	?assertEqual({[<<"img-src *">>], []}, policies("/t/csp")),
+	docs_policy(),
+	%% A policy's own frame-ancestors stays, however it is written.
+	Own = <<"img-src *;Frame-Ancestors 'self'">>,
+	ok = twbs:reconfigure(#{csp => Own}),
+	?assertEqual({[Own], []}, policies("/t/x")),
+	%% Only reported: what is enforced stays as without csp.
+	ok = twbs:reconfigure(#{csp => {report_only, "default-src 'self'"}}),
+	?assertEqual({[<<"frame-ancestors 'none'">>], [<<"default-src 'self'">>]}, policies("/t/x")),
+	?assertEqual({[<<"img-src *">>], []}, policies("/t/csp")),
+	%% Without security_headers the policy is sent just as it was given.
+	ok = twbs:reconfigure(#{csp => "default-src 'self'", security_headers => false}),
+	?assertEqual({[<<"default-src 'self'">>], []}, policies("/t/x")),
+	ok = twbs:reconfigure(#{csp => false}),
+	?assertEqual({[], []}, policies("/t/x"))
+.
+
+%% The policies a path answers with: {Enforced, OnlyReported}.
+policies(Path)
+->
+	{_, Headers, _} = req("GET", Path),
+	Enforced = [Policy || {<<"content-security-policy">>, Policy} <- Headers],
+	{Enforced, [Policy || {<<"content-security-policy-report-only">>, Policy} <- Headers]}
+.
+
+%% The policy names the hash of the inline script that is on the page.
+docs_policy()
+->
+	{200, Headers, Page} = req("GET", "/docs"),
+	{match, [Script]} = re:run(Page, "<script>(.*?)</script>", [{capture, all_but_first, binary}]),
+	Hash = base64:encode(crypto:hash(sha256, Script)),
+	Policy = header("content-security-policy", Headers),
+	?assertNotEqual(nomatch, binary:match(Policy, <<"'sha256-", Hash/binary, "'">>)),
+	?assertNotEqual(nomatch, binary:match(Policy, <<"frame-ancestors 'none'">>))
 .
 
 %% ---------------------------------------------------------------------

@@ -10,6 +10,7 @@
 -define(JSON, [{"Content-Type", "application/json"}]).
 
 handle(#{path_info := [<<"crash">>]}) -> error(boom);
+handle(#{path_info := [<<"csp">>]}) -> {200, [{"content-security-policy", "img-src *"}], <<"ok">>};
 handle(#{path_info := [<<"frame">>]}) -> {200, [{"X-Frame-Options", "SAMEORIGIN"}], <<"ok">>};
 handle(#{path_info := [<<"slow">>]})
 ->

@@ -12,9 +12,9 @@ handler modules you write. It also comes with:
   answers.
 - **Routing**: path parameters (`/users/:id`), virtual hosts, and
   middleware for your own steps in the request pipeline.
-- **Security**: bearer-token auth, CORS, security headers, HSTS, rate
-  limits (failed logins included), per-client connection limits, and
-  support for running behind a reverse proxy.
+- **Security**: bearer-token auth, CORS, security headers, Content
+  Security Policy, HSTS, rate limits (failed logins included), per-client
+  connection limits, and support for running behind a reverse proxy.
 - **Web apps**: cookies, signed cookie sessions, and CSRF protection.
 - **Streaming**: chunked responses, Server-Sent Events, WebSockets, and
   large uploads written to disk, with `multipart/form-data` parsing.
@@ -389,6 +389,31 @@ unless it carries a Bearer token in `Authorization` (Basic credentials
 don't count: browsers send those by themselves). See
 `src/twbs_session.erl` and `src/twbs_csrf.erl`.
 
+### Content Security Policy
+
+The `csp` option tells browsers what your pages may load and run, so a
+script that someone manages to get into a page doesn't run:
+
+```erlang
+twbs:start(#{csp => "default-src 'self'; img-src 'self' data:"}).
+```
+
+It is off by default, because only you know what your pages use:
+`default-src 'self'` also blocks inline scripts and styles, and anything
+from a CDN. Try a policy with `{report_only, Policy}` first. That blocks
+nothing, and the browser's console shows what would have been blocked:
+
+```erlang
+twbs:reconfigure(#{csp => {report_only, "default-src 'self'"}}).
+```
+
+The policy goes on every response, static files included. twbs adds
+`frame-ancestors 'none'` to it, so other sites can't show your pages in a
+frame, unless the policy has its own `frame-ancestors` or
+`security_headers` is off. A handler that sends its own
+`Content-Security-Policy` replaces the policy for that answer, and `/docs`
+always has its own, which lets Swagger UI run.
+
 ### Middleware
 
 Your own steps in the pipeline, for example tracing, your own auth, or
@@ -504,6 +529,7 @@ go in `config/sys.config`.
 | `validate` | `true` | check requests against OpenAPI |
 | `validate_responses` | `false` | log answers that don't match OpenAPI |
 | `security_headers` | `true` | nosniff, frame options, referrer policy |
+| `csp` | `false` | Content-Security-Policy: `"default-src 'self'"`, or `{report_only, Policy}` to try one out |
 | `hsts` | `false` | Strict-Transport-Security max-age, in seconds |
 | `compress` | `true` | gzip handler answers of 1 KB or more in a text type |
 | `trusted_proxies` | `[]` | proxies whose X-Forwarded-For/-Proto are believed |

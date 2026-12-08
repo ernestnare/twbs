@@ -159,9 +159,9 @@ files come straight back.
    for clients that accept it.
 8. **Answer.** Middleware `response/3` runs in reverse order. The
    connection adds the framing (`Content-Length` or chunked), CORS
-   headers, security headers, HSTS over HTTPS, and `X-Request-Id`, and
-   writes the response. Every write has `send_timeout`, and a client that
-   stops reading is closed.
+   headers, security headers, the Content-Security-Policy, HSTS over
+   HTTPS, and `X-Request-Id`, and writes the response. Every write has
+   `send_timeout`, and a client that stops reading is closed.
 9. **Afterwards.** An access log report and a `[twbs, request, stop]`
    event, then the next request on the same connection, unless the client
    asked to close it, the answer was a WebSocket or a stream that ends
@@ -238,6 +238,10 @@ is checked against the operation it matches and converted (`params`,
 - `__Host-` cookie names over HTTPS, so a sibling subdomain or a network
   attacker on plain HTTP can't plant cookies.
 - Security headers on every response; HSTS optional.
+- A Content-Security-Policy for the whole site with `csp`, checked at
+  start. Without it the policy is only `frame-ancestors 'none'`, as twbs
+  can't know what the pages load. `/docs` has its own, which allows only
+  Swagger UI's two scripts.
 - WebSocket handshakes check `Origin`.
 - `X-Forwarded-*` and `X-Request-Id` trusted only from `trusted_proxies`.
 - Swagger UI loads from a CDN with Subresource Integrity hashes.
