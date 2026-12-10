@@ -339,7 +339,9 @@ closed, and its client reconnects.
   twbs's own; the default handler is filtered so nothing shows twice.
   Each request is a report in `[twbs, access]`, which the `access_log`
   file handler also collects, rotated at 10 MB with 5 old files kept. `log_format` picks text
-  or JSON lines (`twbs_log`).
+  or JSON lines (`twbs_log`). Request lines reach the console only without
+  `access_log`, unless `console_requests` says otherwise: printing them is
+  a good part of a small request's cost.
 - **Events** (`twbs_events`) follow the telemetry library's shape: request
   start and stop, handler exceptions and timeouts, rate limits, refused
   connections. Handlers run in the emitting process; one that crashes is

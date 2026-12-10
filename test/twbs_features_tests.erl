@@ -39,6 +39,7 @@ features_test_()
 		{"Permissions-Policy", ?_test(with(#{}, fun permissions/0))},
 		{"options changed while running", ?_test(with(#{}, fun reconfigure/0))},
 		{"JSON access log", ?_test(json_log())},
+		{"request lines on the console only without access_log", ?_test(console_requests())},
 		{"refused connections reported", ?_test(with(client_options(), fun refused_event/0))},
 		{"certificates reloaded", ?_test(certificates())},
 		{"TLS: strong suites in the server's order, no renegotiation", ?_test(tls_settings())},
@@ -599,6 +600,54 @@ json_log()
 	Log = filename:join(twbs_test_lib:tmp_dir(), "access.log"),
 	with(#{log_format => json, access_log => Log, trusted_proxies => [{127, 0, 0, 1}]}, fun json_log/1, [Log]),
 	?assertEqual({error, {bad_option, log_format}}, twbs:start(#{log_format => yaml}))
+.
+
+%% With access_log set, request lines stay off the console unless
+%% console_requests is true; twbs's other messages always show there.
+console_requests()
+->
+	Log = filename:join(twbs_test_lib:tmp_dir(), "access.log"),
+	Cases = [
+		{#{}, true},
+		{#{access_log => Log}, false},
+		{#{access_log => Log, console_requests => true}, true},
+		{#{console_requests => false}, false}],
+	[with(Opts, fun console_check/1, [Shows]) || {Opts, Shows} <- Cases],
+	with(#{}, fun console_reconfigured/1, [Log]),
+	?assertEqual({error, {bad_option, console_requests}}, twbs:start(#{console_requests => sometimes}))
+.
+
+console_check(Shows)
+->
+	?assertEqual(Shows, console_shows([twbs, access])),
+	?assert(console_shows([twbs]))
+.
+
+console_reconfigured(Log)
+->
+	?assert(console_shows([twbs, access])),
+	ok = twbs:reconfigure(#{access_log => Log}),
+	?assertNot(console_shows([twbs, access])),
+	ok = twbs:reconfigure(#{console_requests => true}),
+	?assert(console_shows([twbs, access]))
+.
+
+%% Whether the console handler's filters let an event of Domain through.
+console_shows(Domain)
+->
+	{ok, #{filters := Filters, filter_default := Default}} = logger:get_handler_config(twbs_console),
+	Event = #{level => notice, msg => {string, "x"}, meta => #{domain => Domain}},
+	passes(Filters, Event, Default)
+.
+
+passes([], _Event, Default) -> Default =:= log;
+passes([{_Id, {Fun, Arg}} | Rest], Event, Default)
+->
+	case Fun(Event, Arg) of
+		stop -> false;
+		ignore -> passes(Rest, Event, Default);
+		_Logged -> true
+	end
 .
 
 json_log(Log)

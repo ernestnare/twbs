@@ -90,6 +90,10 @@ log_format => text | json    how twbs's log lines look, on the console
 access_log => "log/access.log"
                              one line per request, rotated at 10 MB
                              (default false)
+console_requests => auto | true | false
+                             request lines on the console as well; auto
+                             shows them only without access_log
+                             (default auto)
 limits   => #{max_body => 1048576,        bytes in a request body
               max_upload => 1048576,     a bigger body, up to this, is written
                                          to a temp file for a handler: see
@@ -330,11 +334,10 @@ twbs:reload_certificates()
 Messages go through logger (domain [twbs]) to a console handler of
 twbs's own; one report per request goes to domain [twbs, access], which
 the access_log file handler collects too. log_format picks plain lines
-or JSON (`twbs_log`). To keep requests out of the shell:
-
-```erlang
-logger:add_handler_filter(twbs_console, no_access, {fun logger_filters:domain/2, {stop, equal, [twbs, access]}}).
-```
+or JSON (`twbs_log`). With access_log set, request lines stay out of the
+shell, where printing one is a good part of what a small request costs;
+console_requests => true shows them there as well, and false hides them
+even without access_log.
 
 `twbs_events` has events for monitoring (request start and stop,
 handler crashes and timeouts, rate limits, refused connections), the
@@ -395,6 +398,7 @@ every open connection.
 	auth => [{iodata(), token_source()}],
 	cors => #{origins => any | [iodata()], max_age => non_neg_integer()} | false,
 	access_log => file:filename_all() | false,
+	console_requests => auto | boolean(),
 	limits => #{atom() => pos_integer()},
 	security_headers => boolean(),
 	csp => iodata() | {report_only, iodata()} | false,
@@ -738,6 +742,7 @@ options(Opts)
 		auth => [],
 		cors => false,
 		access_log => false,
+		console_requests => auto,
 		limits => #{},
 		security_headers => true,
 		csp => false,
@@ -814,6 +819,7 @@ check_option(auth, Auth, _Opts) -> auth_options(Auth);
 check_option(cors, Cors, _Opts) -> cors_options(Cors);
 check_option(access_log, false, _Opts) -> {ok, false};
 check_option(access_log, File, _Opts) when is_list(File); is_binary(File) -> {ok, filename:absname(File)};
+check_option(console_requests, On, _Opts) when On =:= auto; is_boolean(On) -> {ok, On};
 check_option(limits, Limits, _Opts) when is_map(Limits) -> limits_options(Limits);
 check_option(security_headers, On, _Opts) when is_boolean(On) -> {ok, On};
 check_option(csp, Csp, #{security_headers := On}) -> csp_options(Csp, On);
@@ -1347,7 +1353,8 @@ handle_call(_Request, _From, S) -> {reply, {error, unknown_request}, S}.
 %% read them; the route table, logging and the session secret follow.
 apply_options(Changes, Old, New, S = #state{listeners = Listeners})
 ->
-	case maps:with([access_log, log_format], New) =:= maps:with([access_log, log_format], Old) of
+	Logging = [access_log, log_format, console_requests],
+	case maps:with(Logging, New) =:= maps:with(Logging, Old) of
 		true -> ok;
 		false -> ok = start_logging(New)
 	end,
@@ -1653,17 +1660,35 @@ socket_options(Address, _Opts)
 %% access_log set, a file handler collects the [twbs, access] events.
 %% ---------------------------------------------------------------------
 
-start_logging(#{access_log := AccessLog, log_format := Format})
+start_logging(Opts = #{access_log := AccessLog, log_format := Format})
 ->
 	stop_logging(),
 	Console = #{
 		config => #{type => standard_io},
-		filters => [{twbs, {fun logger_filters:domain/2, {log, sub, [twbs]}}}],
+		filters => console_filters(console_requests(Opts)),
 		filter_default => stop,
 		formatter => {twbs_log, #{format => Format}}},
 	ok = logger:add_handler(?CONSOLE_HANDLER, logger_std_h, Console),
 	_ = logger:add_handler_filter(default, ?DEFAULT_FILTER, {fun logger_filters:domain/2, {stop, sub, [twbs]}}),
 	start_access_log(AccessLog, Format)
+.
+
+%% The console shows twbs's messages, and the request lines too unless
+%% access_log has them: printing a line per request is a good part of
+%% what a small request costs. console_requests can say otherwise; options
+%% from before a code upgrade may not have it.
+console_filters(true) -> [{twbs, {fun logger_filters:domain/2, {log, sub, [twbs]}}}];
+console_filters(false)
+->
+	[{no_access, {fun logger_filters:domain/2, {stop, equal, [twbs, access]}}} | console_filters(true)]
+.
+
+console_requests(Opts = #{access_log := AccessLog})
+->
+	case maps:get(console_requests, Opts, auto) of
+		auto -> AccessLog =:= false;
+		On -> On
+	end
 .
 
 start_access_log(false, _Format) -> ok;

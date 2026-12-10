@@ -25,7 +25,7 @@
 	https, docroot, port, redirect, routes, openapi, validate, max_connections,
 	ip, auth, cors, access_log, limits, security_headers, csp, coop, coep, corp, permissions_policy, hsts,
 	trusted_proxies, rate_limit, compress, health, metrics, validate_responses, upload_dir, acceptors,
-	middleware, secret, session, csrf, log_format, cache_control, hosts, file_cache]).
+	middleware, secret, session, csrf, log_format, console_requests, cache_control, hosts, file_cache]).
 %% backlog: connections the system holds for an acceptor to pick up. The
 %% default, 5, drops the rest of a burst of new connections.
 -define(SOCK_OPTS, [binary, {packet, raw}, {active, false}, {reuseaddr, true}, {backlog, 1024}]).

@@ -598,6 +598,7 @@ go in `config/sys.config`.
 | `file_cache` | `1000` | ms a static file's lookup (and a small file's contents) is trusted before the disk is checked again; `0` checks every time. Text files of 1 KB to 1 MB are gzipped once per version and kept, up to 32 MB in all |
 | `cache_control` | `[]` | `[{"/assets/", 31536000}, {"*.woff2", "public, max-age=60"}]` for static files; others get `no-cache` |
 | `log_format` | `text` | `json` for one JSON object per log line |
+| `console_requests` | `auto` | request lines on the console as well; `auto` shows them only without `access_log` |
 | `health` | `true` | `/healthz` |
 | `metrics` | `false` | `/metrics` |
 | `access_log` | `false` | a file, rotated at 10 MB |
@@ -637,7 +638,10 @@ is now.
   put `/metrics` under an `auth` prefix.
 - **Logs**: messages go through `logger`, domain `[twbs]`. Each request is
   one line in domain `[twbs, access]`, which `access_log` writes to a file:
-  text, or JSON with `log_format => json`. Every request has an ID, sent
+  text, or JSON with `log_format => json`. With `access_log` set, request
+  lines stay off the console, where printing them is a good part of what
+  a small request costs; `console_requests => true` shows them there too.
+  Every request has an ID, sent
   back as `X-Request-Id` and in its log line. In text lines, quotes and
   backslashes from the client get a backslash and control characters are
   written as `\xHH`, so a request can't forge fields or send escape codes
