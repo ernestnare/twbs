@@ -13,7 +13,7 @@
 
 {application, twbs,
  [{description, "twbs: a small HTTP/HTTPS server with static files and handler modules"},
-  {vsn, "0.7.0"},
+  {vsn, "0.8.0"},
   {modules, []},
   {registered, [twbs, twbs_sup, users_api]},
   %% crypto hashes the API tokens. ssl is only needed for HTTPS: started
