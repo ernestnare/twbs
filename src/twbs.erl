@@ -1309,15 +1309,16 @@ init({Given, Opts = #{docroot := DocRoot, limits := #{drain_timeout := Drain}}})
 -doc false.
 handle_call({add_route, Host, Key, Module}, _From, S)
 ->
-	ets:insert(?ROUTES, {{Host, Key}, Module}),
+	store_routes(Host, [{Key, Module} | twbs_router:route_list(Host)]),
 	{reply, ok, S}
 ;
 handle_call({remove_route, Host, Key}, _From, S)
 ->
-	case ets:member(?ROUTES, {Host, Key}) of
+	Routes = twbs_router:route_list(Host),
+	case lists:keymember(Key, 1, Routes) of
 		true
 		->
-			ets:delete(?ROUTES, {Host, Key}),
+			store_routes(Host, lists:keydelete(Key, 1, Routes)),
 			{reply, ok, S};
 		false -> {reply, {error, no_such_route}, S}
 	end
@@ -1368,9 +1369,23 @@ apply_options(Changes, Old, New, S = #state{listeners = Listeners})
 
 insert_routes(#{routes := Routes, hosts := Hosts})
 ->
-	true = ets:insert(?ROUTES, [{{default, Key}, Module} || {Key, Module} <- Routes]),
-	HostRoutes = [{{Host, Key}, Module} || {Host, #{routes := Some}} <- maps:to_list(Hosts), {Key, Module} <- Some],
-	true = ets:insert(?ROUTES, HostRoutes),
+	store_routes(default, Routes),
+	_ = [store_routes(Host, Some) || {Host, #{routes := Some}} <- maps:to_list(Hosts)],
+	ok
+.
+
+%% One row per host, its routes best first, so that a request takes the
+%% first one that matches (twbs_router:find_route/2). Of two routes with
+%% the same path, the one earlier in the list stays.
+store_routes(Host, [])
+->
+	true = ets:delete(?ROUTES, Host),
+	ok
+;
+store_routes(Host, Routes)
+->
+	Ranked = [{twbs_router:rank(Key), Key, Module} || {Key, Module} <- lists:ukeysort(1, Routes)],
+	true = ets:insert(?ROUTES, {Host, [{Key, Module} || {_, Key, Module} <- lists:reverse(lists:sort(Ranked))]}),
 	ok
 .
 
@@ -1611,18 +1626,14 @@ ensure_ssl(https)
 close_socket(http, LSock) -> gen_tcp:close(LSock);
 close_socket(https, LSock) -> ssl:close(LSock).
 
-%% packet_size caps every line the HTTP parser will buffer. A longer line
-%% makes Erlang's socket driver close the connection on its own, with no
-%% chance to answer, so the cap is 4 x max_header_size: twbs counts the
-%% bytes itself and answers 414 or 431 for anything between the limit and
-%% the cap, while memory per connection stays bounded.
+%% Sockets are raw: twbs_conn parses requests itself, and caps each line.
 %%
 %% On Windows another program may bind a more specific address on a port
 %% that is already in use (127.0.0.1:8080 while twbs has 0.0.0.0:8080) and
 %% take over that traffic; exclusiveaddruse stops it. Linux doesn't allow
 %% it at all. macOS allows it only to programs of the same user, which
 %% could interfere with twbs anyway, and has no option to stop it.
-socket_options(Address, #{limits := #{max_header_size := MaxHeader}})
+socket_options(Address, _Opts)
 ->
 	Family = case tuple_size(Address) of
 		4 -> [inet];
@@ -1632,7 +1643,7 @@ socket_options(Address, #{limits := #{max_header_size := MaxHeader}})
 		{win32, _} -> [{exclusiveaddruse, true}];
 		_ -> []
 	end,
-	Family ++ [{ip, Address}, {packet_size, 4 * MaxHeader} | ?SOCK_OPTS] ++ Exclusive
+	Family ++ [{ip, Address} | ?SOCK_OPTS] ++ Exclusive
 .
 
 %% ---------------------------------------------------------------------

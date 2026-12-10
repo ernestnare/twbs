@@ -80,10 +80,13 @@ send_response(Conn, Method, {Status, Headers0, Body0}, KeepAlive)
 	end,
 	%% The framing is twbs's alone (RFC 9112, 6.2): a handler's own
 	%% Content-Length, Transfer-Encoding or Connection would contradict it.
-	%% A Date or Server of the handler's replaces twbs's.
-	Headers = without(?FRAMING_HEADERS, Headers0),
-	Own = [twbs_conn:header_key(Name) || {Name, _} <- Headers],
-	Defaults = without(Own, [{"Date", http_date()}, {"Server", "twbs"}]),
+	%% A Date or Server of the handler's replaces twbs's. Each name is made
+	%% lower-case once, for both checks.
+	Keyed = [{twbs_conn:header_key(Name), Header} || Header = {Name, _} <- Headers0],
+	Headers = [Header || {Key, Header} <- Keyed, not lists:member(Key, ?FRAMING_HEADERS)],
+	Own = [Key || {Key, _} <- Keyed],
+	Ours = [{<<"date">>, {"Date", http_date()}}, {<<"server">>, {"Server", "twbs"}}],
+	Defaults = [Header || {Key, Header} <- Ours, not lists:member(Key, Own)],
 	AllHeaders = Defaults ++ [{"Connection", Connection}] ++ Length ++ Headers,
 	StatusLine = ["HTTP/1.1 ", integer_to_list(Status), " ", reason(Status), "\r\n"],
 	Head = [StatusLine, [[Name, ": ", Value, "\r\n"] || {Name, Value} <- AllHeaders], "\r\n"],
@@ -331,19 +334,21 @@ http_date(Posix)
 ->
 	{{Year, Month, Day}, {Hour, Minute, Second}} = calendar:system_time_to_universal_time(Posix, second),
 	WeekDay = day_name(calendar:day_of_the_week(Year, Month, Day)),
-	Format = "~s, ~2..0B ~s ~4..0B ~2..0B:~2..0B:~2..0B GMT",
-	io_lib:format(Format, [WeekDay, Day, month_name(Month), Year, Hour, Minute, Second])
+	Time = [digits(Hour, 2), ":", digits(Minute, 2), ":", digits(Second, 2)],
+	[WeekDay, ", ", digits(Day, 2), " ", month_name(Month), " ", digits(Year, 4), " ", Time, " GMT"]
+.
+
+%% N in decimal, with zeros in front to make Width digits. Every response
+%% has a Date, and io_lib:format takes several times as long.
+digits(N, Width)
+->
+	Digits = integer_to_list(N),
+	lists:duplicate(max(0, Width - length(Digits)), $0) ++ Digits
 .
 
 day_name(N) -> element(N, {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}).
 
 month_name(N) -> element(N, {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}).
-
-%% Headers whose lower-case names aren't in Names.
-without(Names, Headers)
-->
-	[Header || Header = {Name, _} <- Headers, not lists:member(twbs_conn:header_key(Name), Names)]
-.
 
 -doc """
 An HTTP date -> {ok, Posix}; error for anything else. All three forms

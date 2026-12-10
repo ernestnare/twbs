@@ -8,7 +8,7 @@ part.
 ## Goals
 
 - **Plain OTP.** No dependencies outside Erlang/OTP 27 or later: HTTP
-  parsing comes from the VM (`{packet, http_bin}`), TLS from `ssl`, JSON
+  parsing comes from the VM (`erlang:decode_packet/3`), TLS from `ssl`, JSON
   from `json`.
 - **One process per connection.** A slow, broken or hostile client holds
   up only its own process.
@@ -101,7 +101,7 @@ references to the old value, so only rare changes go there: starts,
 
 | Table | Access | Holds |
 |---|---|---|
-| `twbs_routes` | protected, read concurrency | `{Host, Key} => Module`; only the server writes it |
+| `twbs_routes` | protected, read concurrency | `Host => [{Key, Module}]`, best first; only the server writes it |
 | `twbs_connections` | public, write concurrency | `{Pid, idle \| busy, Client}` for every open connection |
 | `twbs_rates` | public, write concurrency | request and failed-login counters per client per window |
 | `twbs_files` | public | static file lookups, and the contents of files up to 32 KB |
@@ -128,7 +128,10 @@ files come straight back.
    with ECDHE and AES-GCM or ChaCha20, no CCM_8 suites, the server's order
    winning, and no renegotiation (RFC 9846).
 4. **Read.** The VM's HTTP parser reads the request line and headers,
-   within `header_timeout` and `max_header_size`. Each read gets only the
+   within `header_timeout` and `max_header_size`. The socket stays raw: a
+   head that arrives at once takes one read and is parsed in memory, and
+   bytes read past it (a body, or the next request from a client that
+   pipelines) are kept for the next read. Each read gets only the
    time left until an absolute deadline, so a client can't stretch a
    request by sending a byte at a time. A body comes in with
    `Content-Length` or chunked, up to `max_body`; a bigger one, up to

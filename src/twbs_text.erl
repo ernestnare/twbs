@@ -10,8 +10,21 @@ any bytes and only change ASCII.
 
 -export([lower/1, trim/1, utf8/1]).
 
+%% Most names are lower-case already (a request's, once parsed, and many a
+%% handler's): those come back as they are, without a copy.
 -spec lower(iodata()) -> binary().
-lower(Text) -> << <<(lower_char(Char))>> || <<Char>> <= iolist_to_binary(Text) >>.
+lower(Text) when is_binary(Text)
+->
+	case has_upper(Text) of
+		true -> list_to_binary([lower_char(Char) || <<Char>> <= Text]);
+		false -> Text
+	end
+;
+lower(Text) -> lower(iolist_to_binary(Text)).
+
+has_upper(<<Char, _/binary>>) when Char >= $A, Char =< $Z -> true;
+has_upper(<<_, Rest/binary>>) -> has_upper(Rest);
+has_upper(<<>>) -> false.
 
 lower_char(Char) when Char >= $A, Char =< $Z -> Char + 32;
 lower_char(Char) -> Char.

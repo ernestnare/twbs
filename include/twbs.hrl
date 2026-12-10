@@ -28,7 +28,7 @@
 	middleware, secret, session, csrf, log_format, cache_control, hosts, file_cache]).
 %% backlog: connections the system holds for an acceptor to pick up. The
 %% default, 5, drops the rest of a burst of new connections.
--define(SOCK_OPTS, [binary, {packet, http_bin}, {active, false}, {reuseaddr, true}, {backlog, 1024}]).
+-define(SOCK_OPTS, [binary, {packet, raw}, {active, false}, {reuseaddr, true}, {backlog, 1024}]).
 -define(HANDSHAKE_TIMEOUT, 10000).
 -define(LINGER_TIMEOUT, 2000).       % draining a client before closing
 
@@ -65,9 +65,6 @@
 	"^[a-z][a-z0-9-]*=",
 	"(?:(?<source>\\*|self|src|\"[^\"]+\")|\\( *(?:(?&source)(?: +(?&source))*)? *\\))",
 	"(?:; *report-to=[A-Za-z0-9_-]+)?$"]).
-%% A Host header's value: a name or IPv4 address, or an IPv6 address in
-%% brackets, then maybe a port.
--define(HOST_PATTERN, "^(?:\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9._~!$&'()*+,;=%-]*)(?::[0-9]*)?$").
 %% Headers a response gets from twbs alone: a handler's copies would
 %% contradict the framing twbs sends.
 -define(FRAMING_HEADERS, [<<"content-length">>, <<"transfer-encoding">>, <<"connection">>]).
@@ -84,6 +81,7 @@
 -define(GZIP_CACHE, 33554432).       % bytes of gzipped static files kept; when full it starts over
 -define(CERT_CHECK, 30000).          % ms between looks at the certificate files
 -define(STREAM_BYTES, twbs_stream_bytes).
+-define(UNREAD, twbs_unread).        % bytes a connection has read but not used yet
 -define(SSE_HEARTBEAT, 15000).       % ms an SSE stream may stay quiet before twbs sends a comment line
 -define(UPLOAD_SWEEP, 3600000).      % ms between looks for forgotten upload files
 -define(STALE_UPLOAD, 3600000).      % ms untouched before such a file is forgotten

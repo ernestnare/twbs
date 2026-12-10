@@ -67,6 +67,7 @@ tests(Ctx)
 		{"handlers can't change the framing", ?_test(handler_framing())},
 		{"If-Match and If-Unmodified-Since", ?_test(preconditions())},
 		{"keep-alive", ?_test(keep_alive())},
+		{"heads read at once, the bytes after them kept", ?_test(reads())},
 		{"JSON errors for JSON clients", ?_test(json_errors())},
 		{"openapi.json marks protected paths", ?_test(openapi())},
 		{"access log", ?_test(access_log(Ctx))},
@@ -365,6 +366,89 @@ keep_alive()
 	ok = twbs_test_lib:send_req(Sock, "GET", "/page.txt", []),
 	?assertMatch({200, _, _}, twbs_test_lib:recv_response(Sock)),
 	gen_tcp:close(Sock)
+.
+
+%% A head that arrives at once is parsed from one read, and what was read
+%% past it is kept: bodies, pipelined requests and a WebSocket frame sent
+%% right behind its handshake all arrive whole. A head sent in pieces works
+%% too, and a line too long to wait for gets 414 or 431, not a reset.
+reads()
+->
+	Upload = <<"POST /t/upload HTTP/1.1\r\nHost: x\r\n">>,
+	Pipelined = [
+		<<"GET /t/a HTTP/1.1\r\nHost: x\r\n\r\n">>,
+		Upload, <<"Content-Length: 7\r\n\r\nabcdefg">>,
+		Upload, <<"Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n5\r\nefghi\r\n0\r\n\r\n">>,
+		<<"GET /t/d HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>],
+	Answers = [json:decode(Body) || {200, Body} <- responses(exchange(Pipelined))],
+	?assertMatch([
+		#{<<"route">> := [<<"a">>]},
+		#{<<"body_size">> := 7},
+		#{<<"body_size">> := 9},
+		#{<<"route">> := [<<"d">>]}], Answers),
+	Sock = connect(),
+	send_slowly(Sock, <<"GET /t/e HTTP/1.1\r\nHost: x\r\nX-Pad: abcdefghij\r\nConnection: close\r\n\r\n">>),
+	?assertMatch([{200, _}], responses(recv_until(Sock, closed, <<>>))),
+	Upgrade = [
+		<<"GET /t/ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n">>,
+		<<"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n">>],
+	Ws = connect(),
+	%% A text frame "early", masked with zeros; the server echoes it unmasked.
+	ok = gen_tcp:send(Ws, [Upgrade, <<1:1, 0:3, 1:4, 1:1, 5:7, 0:32, "early">>]),
+	?assertNotEqual(nomatch, binary:match(recv_until(Ws, <<129, 5, "early">>, <<>>), <<129, 5, "early">>)),
+	ok = gen_tcp:close(Ws),
+	Long = binary:copy(<<"a">>, 200000),
+	?assertMatch({414, _, _}, raw([<<"GET /">>, Long, <<" HTTP/1.1\r\nHost: x\r\n\r\n">>])),
+	?assertMatch({431, _, _}, raw([<<"GET / HTTP/1.1\r\nHost: x\r\nX: ">>, Long, <<"\r\n\r\n">>]))
+.
+
+connect()
+->
+	{ok, Sock} = gen_tcp:connect("localhost", twbs_test_lib:port(), [binary, {active, false}, {nodelay, true}]),
+	Sock
+.
+
+%% Sends Data and reads until the server closes.
+exchange(Data)
+->
+	Sock = connect(),
+	ok = gen_tcp:send(Sock, Data),
+	recv_until(Sock, closed, <<>>)
+.
+
+%% Reads until Wanted has arrived, or the connection closes.
+recv_until(Sock, Wanted, Acc)
+->
+	case is_binary(Wanted) andalso binary:match(Acc, Wanted) =/= nomatch of
+		true -> Acc;
+		false
+		->
+			case gen_tcp:recv(Sock, 0, 5000) of
+				{ok, Data} -> recv_until(Sock, Wanted, <<Acc/binary, Data/binary>>);
+				{error, _} -> Acc
+			end
+	end
+.
+
+%% Six bytes at a time, with a pause between.
+send_slowly(Sock, <<Piece:6/binary, Rest/binary>>)
+->
+	ok = gen_tcp:send(Sock, Piece),
+	timer:sleep(5),
+	send_slowly(Sock, Rest)
+;
+send_slowly(Sock, Last) -> ok = gen_tcp:send(Sock, Last).
+
+%% The responses in what a connection received, as {Status, Body}.
+responses(<<>>) -> [];
+responses(Data)
+->
+	[Head, Rest] = binary:split(Data, <<"\r\n\r\n">>),
+	<<"HTTP/1.1 ", Code:3/binary, _/binary>> = Head,
+	{match, [Length]} = re:run(Head, "\r\ncontent-length: *([0-9]+)", [caseless, {capture, all_but_first, binary}]),
+	Size = binary_to_integer(Length),
+	<<Body:Size/binary, Next/binary>> = Rest,
+	[{binary_to_integer(Code), Body} | responses(Next)]
 .
 
 json_errors()

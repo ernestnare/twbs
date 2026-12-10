@@ -267,7 +267,6 @@ spool_upload(Req, Conn, Len, Headers, Timeout, File)
 		{ok, Fd}
 		->
 			_ = twbs_conn:send_continue(Conn, maps:get(version, Req), Headers),
-			_ = twbs_conn:sock_setopts(Conn, [{packet, raw}]),
 			Result = spool(Conn, Fd, Len, twbs_conn:deadline(Timeout)),
 			_ = file:close(Fd),
 			case Result of
@@ -439,17 +438,18 @@ decode_segment(Segment)
 .
 
 %% The longest route that matches wins; of two as long, the one with more
-%% literal segments ("/users/me" beats "/users/:id").
-find_route(Host, Segments)
+%% literal segments ("/users/me" beats "/users/:id"). twbs keeps each
+%% host's routes in that order, so the first that matches is the one.
+find_route(Host, Segments) -> first_match(route_list(Host), Segments).
+
+first_match([{Key, Module} | Routes], Segments)
 ->
-	Routes = route_list(Host),
-	Matches = [
-		{rank(Key), Module, Bindings, Rest} || {Key, Module} <- Routes, {ok, Bindings, Rest} <- [match(Key, Segments)]],
-	case lists:reverse(lists:keysort(1, Matches)) of
-		[{_, Module, Bindings, PathInfo} | _] -> {ok, Module, Bindings, PathInfo};
-		[] -> none
+	case match(Key, Segments) of
+		{ok, Bindings, PathInfo} -> {ok, Module, Bindings, PathInfo};
+		nomatch -> first_match(Routes, Segments)
 	end
-.
+;
+first_match([], _Segments) -> none.
 
 -doc """
 {ok, Bindings, Rest} when Key matches the start of Segments: literal
@@ -465,11 +465,12 @@ match(_Key, _Segments, _Bindings) -> nomatch.
 
 rank(Key) -> {length(Key), length([Segment || Segment <- Key, is_binary(Segment)])}.
 
--doc "The host's routes, or none while the server isn't running.".
+-doc "The host's routes, best first, or none while the server isn't running.".
 route_list(Host)
 ->
-	try ets:match_object(?ROUTES, {{Host, '_'}, '_'}) of
-		Routes -> [{Key, Module} || {{_, Key}, Module} <- Routes]
+	try ets:lookup(?ROUTES, Host) of
+		[{_, Routes}] -> Routes;
+		[] -> []
 	catch
 		error:badarg -> []
 	end

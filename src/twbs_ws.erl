@@ -188,9 +188,11 @@ bytes sent, for the access log.
 -spec run({gen_tcp, inet:socket()} | {ssl, ssl:sslsocket()}, module(), term(), options()) -> non_neg_integer().
 run(Conn, Module, Arg, #{max_frame := Max, ping_interval := Interval})
 ->
-	_ = setopts(Conn, [{packet, raw}, {active, once}]),
+	_ = setopts(Conn, [{active, once}]),
 	_ = erlang:send_after(Interval, self(), {?MODULE, ping}),
-	W = #ws{conn = Conn, module = Module, max_frame = Max, ping_interval = Interval},
+	%% Frames the client sent right behind its handshake were read with it.
+	Unread = twbs_conn:take_unread(),
+	W = #ws{conn = Conn, module = Module, max_frame = Max, ping_interval = Interval, buffer = Unread},
 	callback(W, init, [Arg])
 .
 

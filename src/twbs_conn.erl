@@ -9,7 +9,7 @@ Part of twbs, not for use on its own; see `twbs`.
 
 %% For twbs's other modules.
 -export([accept/2, connection/2, context/1, deadline/1, draining/0, header/2, header_key/1, linger_close/1,
-	peer/1, peer_ip/1, send_continue/3, sock_close/1, sock_recv/3, sock_send/2, sock_setopts/2,
+	peer/1, peer_ip/1, send_continue/3, sock_close/1, sock_recv/3, sock_send/2, sock_setopts/2, take_unread/0,
 	time_left/1, trusted/2]).
 
 %% Started or called through ?MODULE, so that running processes move on to
@@ -76,9 +76,39 @@ ready(Conn, Key)
 -doc """
 A connection is {gen_tcp, Socket} or {ssl, Socket}. Both modules have
 the same recv, send and close; options and the peer address go through
-inet for plain TCP.
+inet for plain TCP. The socket stays in raw mode: bytes read past a
+request head (the start of a body, or the next request) wait in the
+process dictionary, and the next read takes them first.
 """.
-sock_recv({Transport, Sock}, Len, Timeout) -> Transport:recv(Sock, Len, Timeout).
+sock_recv({Transport, Sock}, Len, Timeout)
+->
+	case take_unread() of
+		<<>> -> Transport:recv(Sock, Len, Timeout);
+		Unread when Len =:= 0 -> {ok, Unread};
+		<<Data:Len/binary, Rest/binary>>
+		->
+			keep_unread(Rest),
+			{ok, Data};
+		Unread
+		->
+			case Transport:recv(Sock, Len - byte_size(Unread), Timeout) of
+				{ok, More} -> {ok, <<Unread/binary, More/binary>>};
+				Error -> Error
+			end
+	end
+.
+
+-doc "The bytes read but not used yet; they are the caller's from now on.".
+take_unread()
+->
+	case erase(?UNREAD) of
+		undefined -> <<>>;
+		Unread -> Unread
+	end
+.
+
+keep_unread(<<>>) -> ok;
+keep_unread(Unread) -> _ = put(?UNREAD, Unread), ok.
 
 sock_send({Transport, Sock}, Data) -> Transport:send(Sock, Data).
 
@@ -95,7 +125,6 @@ close (RFC 9112, 9.6).
 linger_close(Conn)
 ->
 	_ = sock_shutdown(Conn, write),
-	_ = sock_setopts(Conn, [{packet, raw}]),
 	discard_input(Conn, deadline(?LINGER_TIMEOUT)),
 	sock_close(Conn)
 .
@@ -154,8 +183,9 @@ serve(Conn, Key, Ctx = #{scheme := Scheme, cors := Cors, limits := Limits})
 				client => peer_ip(Peer)},
 			Req = with_request_id(Bare, maps:get(trusted_proxies, Ctx)),
 			started(Req),
-			Error = twbs_http:error_page(Status, twbs_http:error_format(Headers)),
-			Response = request_id_header(secure(twbs_cors:add_cors(Error, Headers, Cors), Req, Ctx), Req),
+			Error = twbs_cors:add_cors(twbs_http:error_page(Status, twbs_http:error_format(Headers)), Headers, Cors),
+			Present = header_keys(Error),
+			Response = request_id_header(secure(Error, Present, Req, Ctx), Present, Req),
 			Bytes = twbs_http:send_response(Conn, 'GET', Response, false),
 			finished(Req, Response, Bytes, Started),
 			linger_close(Conn);
@@ -170,8 +200,9 @@ answer(Conn, Key, Req0 = #{method := Method, headers := Headers}, KeepAlive0, Ct
 	Req = with_request_id(forwarded(Req0#{scheme => Scheme}, Proxies), Proxies),
 	started(Req),
 	Answer = twbs_cors:add_cors(framing(twbs_router:dispatch(Req, Ctx), Req), Headers, Cors),
-	Response = request_id_header(secure(Answer, Req, Ctx), Req),
-	KeepAlive = KeepAlive0 andalso not draining() andalso not closes(Response),
+	Present = header_keys(Answer),
+	Response = request_id_header(secure(Answer, Present, Req, Ctx), Present, Req),
+	KeepAlive = KeepAlive0 andalso not draining() andalso not closes(Response, Present),
 	Bytes = twbs_http:send_response(Conn, Method, Response, KeepAlive),
 	finished(Req, Response, Bytes, Started),
 	case {KeepAlive, Req} of
@@ -193,10 +224,10 @@ latest(Key, Ctx)
 %% The security headers, the Content-Security-Policy, the headers that are an
 %% option each, and HSTS over HTTPS when it is on, added to every response
 %% unless the handler set the same header itself. A context from before a
-%% code upgrade may not have the newer options.
-secure({Status, Headers, Body}, #{scheme := Scheme}, Ctx = #{security_headers := On, hsts := Hsts})
+%% code upgrade may not have the newer options. Present has the response's
+%% header names, lower-case.
+secure({Status, Headers, Body}, Present, #{scheme := Scheme}, Ctx = #{security_headers := On, hsts := Hsts})
 ->
-	Present = [header_key(Name) || {Name, _} <- Headers],
 	Csp = case lists:member(<<"content-security-policy">>, Present) of
 		true -> [];
 		false -> csp_headers(maps:get(csp, Ctx, false), On)
@@ -226,6 +257,10 @@ hsts_header(_Scheme, _Hsts) -> [].
 
 header_key(Name) -> twbs_text:lower(Name).
 
+%% A response's header names, lower-case, worked out once for the checks
+%% that follow.
+header_keys({_Status, Headers, _Body}) -> [header_key(Name) || {Name, _} <- Headers].
+
 %% A streamed body goes chunked to HTTP/1.1 clients; HTTP/1.0 has no
 %% chunks, so there it ends when the connection closes.
 framing({Status, Headers, {stream, Producer}}, #{version := {1, Minor}}) when Minor >= 1
@@ -240,14 +275,19 @@ framing({101, _Headers, {websocket, _Module, _Arg, _Opts}}, #{method := 'HEAD'})
 ;
 framing(Response, _Req) -> Response.
 
-closes({_Status, _Headers, {stream, _Producer, close}}) -> true;
-closes({_Status, _Headers, {websocket, _Module, _Arg, _Opts}}) -> true;
+closes({_Status, _Headers, {stream, _Producer, close}}, _Present) -> true;
+closes({_Status, _Headers, {websocket, _Module, _Arg, _Opts}}, _Present) -> true;
 %% The Connection header is twbs's to send, but a handler's Connection:
 %% close still ends the connection after its answer.
-closes({_Status, Headers, _Body})
+closes({_Status, Headers, _Body}, Present)
 ->
-	Values = [Value || {Name, Value} <- Headers, header_key(Name) =:= <<"connection">>],
-	lists:member(<<"close">>, connection_tokens(Values))
+	case lists:member(<<"connection">>, Present) of
+		true
+		->
+			Values = [Value || {Name, Value} <- Headers, header_key(Name) =:= <<"connection">>],
+			lists:member(<<"close">>, connection_tokens(Values));
+		false -> false
+	end
 .
 
 -doc """
@@ -341,9 +381,9 @@ new_id(undefined) -> binary:encode_hex(crypto:strong_rand_bytes(8), lowercase);
 new_id(Id) -> Id.
 
 %% Unless the handler set one itself.
-request_id_header(Response = {Status, Headers, Body}, #{request_id := Id})
+request_id_header(Response = {Status, Headers, Body}, Present, #{request_id := Id})
 ->
-	case lists:member(<<"x-request-id">>, [header_key(Name) || {Name, _} <- Headers]) of
+	case lists:member(<<"x-request-id">>, Present) of
 		true -> Response;
 		false -> {Status, [{"X-Request-Id", Id} | Headers], Body}
 	end
@@ -451,20 +491,20 @@ ip_number(Ip)
 %% Returns {ok, Req, KeepAlive}; {error, HttpStatus, Headers} for requests
 %% we answer with an error page (Headers decide between HTML and JSON); or
 %% {error, Reason} when the connection is gone or sat idle too long.
-read_request(Conn, Limits) -> read_request(Conn, Limits, 1).
+read_request(Conn, Limits = #{idle_timeout := Idle}) -> read_request(Conn, Limits, deadline(Idle), 1).
 
 %% One empty line before the request line is skipped (RFC 9112, 2.2): some
 %% clients send a line end after a POST body.
-read_request(Conn, Limits = #{idle_timeout := Idle}, Blanks)
+read_request(Conn, Limits = #{max_header_size := Max}, Deadline, Blanks)
 ->
-	case sock_recv(Conn, 0, Idle) of
+	case read_packet(Conn, http_bin, Max, Deadline) of
 		{ok, {http_request, Method, Uri, Version}}
 		->
 			twbs:mark(busy),
 			read_after_request_line(Conn, {Method, Uri, Version}, Limits);
 		{ok, {http_error, Line}} when Blanks > 0, Line =:= <<"\r\n">> orelse Line =:= <<"\n">>
 		->
-			read_request(Conn, Limits, Blanks - 1);
+			read_request(Conn, Limits, Deadline, Blanks - 1);
 		{ok, {http_error, _}} -> {error, 400, []};
 		{error, emsgsize} -> {error, 414, []};
 		{error, Reason} -> {error, Reason}
@@ -584,7 +624,34 @@ check_headers(Version, Headers)
 %% uri-host [":" port] (RFC 9110, 7.2): a name or IPv4 address, or an IPv6
 %% address in brackets, then maybe a port. Empty is allowed, for a target
 %% without a host.
-valid_host(Host) -> re:run(Host, ?HOST_PATTERN, [{capture, none}]) =:= match.
+valid_host(<<"[", Rest/binary>>)
+->
+	case binary:split(Rest, <<"]">>) of
+		[Address, Port] -> Address =/= <<>> andalso only(fun ipv6_char/1, Address) andalso valid_port(Port);
+		[_] -> false
+	end
+;
+valid_host(Host)
+->
+	case binary:split(Host, <<":">>) of
+		[Name] -> only(fun name_char/1, Name);
+		[Name, Port] -> only(fun name_char/1, Name) andalso only(fun digit/1, Port)
+	end
+.
+
+valid_port(<<>>) -> true;
+valid_port(<<":", Digits/binary>>) -> only(fun digit/1, Digits);
+valid_port(_After) -> false.
+
+%% Unreserved, sub-delims and % (RFC 3986, 3.2.2).
+name_char(Char) when Char >= $a, Char =< $z; Char >= $A, Char =< $Z; Char >= $0, Char =< $9 -> true;
+name_char(Char) -> lists:member(Char, "._~!$&'()*+,;=%-").
+
+ipv6_char(Char) -> hex_digit(Char) orelse Char =:= $: orelse Char =:= $..
+
+%% Whether every byte passes Test.
+only(Test, <<Char, Rest/binary>>) -> Test(Char) andalso only(Test, Rest);
+only(_Test, <<>>) -> true.
 
 count(Name, Headers) -> length([Value || {Key, Value} <- Headers, Key =:= Name]).
 
@@ -606,12 +673,39 @@ time_left(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
 method(<<"PATCH">>) -> 'PATCH';
 method(Method) -> Method.
 
+%% The next line of a request head (Type http_bin or httph_bin) or of a
+%% chunked body (line), parsed by the VM's HTTP parser from the bytes read
+%% so far. The socket is read again only while those hold no whole line,
+%% so a head that arrives at once takes one read. A line still without its
+%% end after Max bytes gets emsgsize, which becomes 414 or 431.
+read_packet(Conn = {Transport, Sock}, Type, Max, Deadline)
+->
+	Unread = take_unread(),
+	case erlang:decode_packet(Type, Unread, []) of
+		{ok, Packet, Rest}
+		->
+			keep_unread(Rest),
+			{ok, Packet};
+		{more, _} when byte_size(Unread) > Max -> {error, emsgsize};
+		{more, _}
+		->
+			case Transport:recv(Sock, 0, time_left(Deadline)) of
+				{ok, Data}
+				->
+					keep_unread(<<Unread/binary, Data/binary>>),
+					read_packet(Conn, Type, Max, Deadline);
+				Error -> Error
+			end;
+		{error, Reason} -> {error, Reason}
+	end
+.
+
 %% Too many headers, or more bytes than max_header_size in all, get 431.
 read_headers(_Conn, _Acc, Count, _Bytes, _Deadline, #{max_headers := Max}) when Count >= Max -> {error, 431};
 read_headers(_Conn, _Acc, _Count, Bytes, _Deadline, #{max_header_size := Max}) when Bytes > Max -> {error, 431};
 read_headers(Conn, Acc, Count, Bytes, Deadline, Limits)
 ->
-	case sock_recv(Conn, 0, time_left(Deadline)) of
+	case read_packet(Conn, httph_bin, maps:get(max_header_size, Limits), Deadline) of
 		{ok, {http_header, _, Name0, _, Value0}}
 		->
 			Name = header_name(Name0),
@@ -654,10 +748,9 @@ header(Name, Headers)
 	end
 .
 
-%% The http_bin parser stops after the headers. For a body, switch the
-%% socket to raw (and line mode for chunk sizes), read the body, then
-%% switch back so the next request on this connection is parsed again.
-read_body(Conn, Version, Headers, Deadline, #{max_body := MaxBody, max_upload := MaxUpload})
+%% A Content-Length body is read whole. A chunked one's size and trailer
+%% lines are parsed as the head's are, each up to max_header_size.
+read_body(Conn, Version, Headers, Deadline, #{max_body := MaxBody, max_upload := MaxUpload, max_header_size := MaxLine})
 ->
 	case {header(<<"transfer-encoding">>, Headers), header(<<"content-length">>, Headers)} of
 		{undefined, undefined} -> {ok, <<>>};
@@ -673,7 +766,7 @@ read_body(Conn, Version, Headers, Deadline, #{max_body := MaxBody, max_upload :=
 		{Encoding, undefined}
 		->
 			case twbs_text:lower(twbs_text:trim(Encoding)) of
-				<<"chunked">> -> recv_body(Conn, Version, Headers, {chunked, MaxBody}, Deadline);
+				<<"chunked">> -> recv_body(Conn, Version, Headers, {chunked, MaxBody, MaxLine}, Deadline);
 				_ -> {error, 501}
 			end;
 		_
@@ -699,12 +792,12 @@ digit(Char) -> Char >= $0 andalso Char =< $9.
 
 hex_digit(Char) -> digit(Char) orelse (Char >= $a andalso Char =< $f) orelse (Char >= $A andalso Char =< $F).
 
-%% How is {length, Len} for a Content-Length body or {chunked, MaxBody}.
+%% How is {length, Len} for a Content-Length body or {chunked, MaxBody,
+%% MaxLine}.
 recv_body(Conn, Version, Headers, How, Deadline)
 ->
 	send_continue(Conn, Version, Headers),
 	Result = read_body_as(How, Conn, Deadline),
-	_ = sock_setopts(Conn, [{packet, http_bin}]),
 	case Result of
 		{error, timeout} -> {error, 408};
 		_ -> Result
@@ -712,7 +805,7 @@ recv_body(Conn, Version, Headers, How, Deadline)
 .
 
 read_body_as({length, Len}, Conn, Deadline) -> read_exact(Conn, Len, Deadline);
-read_body_as({chunked, MaxBody}, Conn, Deadline) -> read_chunks(Conn, [], 0, Deadline, MaxBody).
+read_body_as({chunked, MaxBody, MaxLine}, Conn, Deadline) -> read_chunks(Conn, [], 0, Deadline, MaxBody, MaxLine).
 
 -doc """
 Clients such as curl wait for this before sending a larger body. HTTP/1.0
@@ -733,33 +826,25 @@ send_continue(Conn, {1, 1}, Headers)
 ;
 send_continue(_Conn, _Version, _Headers) -> ok.
 
-read_exact(Conn, Len, Deadline)
-->
-	_ = sock_setopts(Conn, [{packet, raw}]),
-	sock_recv(Conn, Len, time_left(Deadline))
-.
+read_exact(Conn, Len, Deadline) -> sock_recv(Conn, Len, time_left(Deadline)).
 
-read_line(Conn, Deadline)
-->
-	_ = sock_setopts(Conn, [{packet, line}]),
-	sock_recv(Conn, 0, time_left(Deadline))
-.
+read_line(Conn, MaxLine, Deadline) -> read_packet(Conn, line, MaxLine, Deadline).
 
 %% A chunked body is "<hex size>[;extension]\r\n<data>\r\n" repeated,
 %% ending with a chunk of size 0 and optional trailer lines.
-read_chunks(Conn, Acc, Total, Deadline, MaxBody)
+read_chunks(Conn, Acc, Total, Deadline, MaxBody, MaxLine)
 ->
-	case read_line(Conn, Deadline) of
+	case read_line(Conn, MaxLine, Deadline) of
 		{ok, Line}
 		->
 			case chunk_size(Line) of
-				{ok, 0} -> skip_trailers(Conn, iolist_to_binary(Acc), 0, Deadline);
+				{ok, 0} -> skip_trailers(Conn, iolist_to_binary(Acc), 0, MaxLine, Deadline);
 				{ok, Len} when Total + Len =< MaxBody
 				->
 					case read_exact(Conn, Len + 2, Deadline) of
 						{ok, <<Data:Len/binary, "\r\n">>}
 						->
-							read_chunks(Conn, [Acc, Data], Total + Len, Deadline, MaxBody);
+							read_chunks(Conn, [Acc, Data], Total + Len, Deadline, MaxBody, MaxLine);
 						{ok, _} -> {error, 400};
 						DataError -> DataError
 					end;
@@ -791,13 +876,13 @@ trailing_blanks_off(Bin)
 	end
 .
 
-skip_trailers(_Conn, _Body, Count, _Deadline) when Count >= 100 -> {error, 400};
-skip_trailers(Conn, Body, Count, Deadline)
+skip_trailers(_Conn, _Body, Count, _MaxLine, _Deadline) when Count >= 100 -> {error, 400};
+skip_trailers(Conn, Body, Count, MaxLine, Deadline)
 ->
-	case read_line(Conn, Deadline) of
+	case read_line(Conn, MaxLine, Deadline) of
 		{ok, <<"\r\n">>} -> {ok, Body};
 		{ok, <<"\n">>} -> {ok, Body};
-		{ok, _Trailer} -> skip_trailers(Conn, Body, Count + 1, Deadline);
+		{ok, _Trailer} -> skip_trailers(Conn, Body, Count + 1, MaxLine, Deadline);
 		Error -> Error
 	end
 .
