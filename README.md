@@ -656,7 +656,8 @@ is now.
   ```
 - **Stopping**: `twbs:stop()` stops accepting connections, gives requests
   in progress `drain_timeout` to finish, and closes WebSockets with code
-  1001.
+  1001. A connection opened just before, whose request is still on its
+  way, is answered too; one that has sent nothing for a second is closed.
 - **Reloading code**: the server is a `gen_server`, so loading a new
   version of a module takes effect without a restart.
 

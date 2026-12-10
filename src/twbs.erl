@@ -486,6 +486,11 @@ returns. A 101 with a websocket body comes from `twbs_ws:upgrade/3,4`.
 	opts = #{} :: map() | hidden}).
 -define(NOT_RELOADABLE, [port, ip, https, redirect, acceptors]).
 
+%% How long, from the time it came, stopping waits for a new connection's
+%% first request: a moment after connecting is when it is sent, while one
+%% that has sent nothing for longer is a browser's preconnect, say.
+-define(NEW_PATIENCE, 1000).
+
 -include("../include/twbs.hrl").
 
 %% For twbs's other modules; not part of the API.
@@ -1787,10 +1792,13 @@ close_listener({https, _Port, LSock, _Acceptors, _Key}) -> ssl:close(LSock).
 shutdown(Listeners, Drain)
 ->
 	close_listeners(Listeners),
-	%% Busy connections answer with Connection: close, so clients don't
-	%% try to send another request on them.
-	_ = [Pid ! ?STOPPING || {Pid, busy, _} <- ets:tab2list(?CONNS)],
-	drain(twbs_conn:deadline(Drain)),
+	Deadline = twbs_conn:deadline(Drain),
+	wait_for_acceptors(Listeners, Deadline),
+	%% Connections waited for answer with Connection: close, so clients
+	%% don't try to send another request on them.
+	Now = erlang:monotonic_time(millisecond),
+	_ = [Pid ! ?STOPPING || {Pid, State, _} <- ets:tab2list(?CONNS), waited_for(State, Now)],
+	drain(Deadline),
 	ets:delete(?CONNS),
 	ets:delete(?ROUTES),
 	ets:delete(?RATES),
@@ -1802,12 +1810,35 @@ shutdown(Listeners, Drain)
 	stop_logging()
 .
 
-%% Idle connections are closed at once; busy ones get until Deadline to
-%% finish the request they are on, then everything left is closed.
+%% An acceptor may be handing a connection over as its listen socket
+%% closes: once they have all ended, every connection is in the table.
+wait_for_acceptors(Listeners, Deadline)
+->
+	await_down([monitor(process, Pid) || {_, _, _, Acceptors, _} <- Listeners, Pid <- Acceptors], Deadline)
+.
+
+await_down([], _Deadline) -> ok;
+await_down([Ref | Refs], Deadline)
+->
+	receive
+		{'DOWN', Ref, process, _, _} -> await_down(Refs, Deadline)
+	after twbs_conn:time_left(Deadline)
+		->
+			_ = [demonitor(Left, [flush]) || Left <- [Ref | Refs]],
+			ok
+	end
+.
+
+%% Idle connections are closed at once. Busy ones get until Deadline to
+%% finish the request they are on, and new ones to send their first,
+%% unless they have been quiet for NEW_PATIENCE. Then everything left is
+%% closed.
 drain(Deadline)
 ->
-	_ = [exit(Pid, shutdown) || {Pid, idle, _} <- ets:tab2list(?CONNS)],
-	Busy = [Pid || {Pid, busy, _} <- ets:tab2list(?CONNS), is_process_alive(Pid)],
+	Now = erlang:monotonic_time(millisecond),
+	Conns = ets:tab2list(?CONNS),
+	_ = [exit(Pid, shutdown) || {Pid, State, _} <- Conns, not waited_for(State, Now)],
+	Busy = [Pid || {Pid, State, _} <- Conns, waited_for(State, Now), is_process_alive(Pid)],
 	case Busy =:= [] orelse twbs_conn:time_left(Deadline) =:= 0 of
 		true
 		->
@@ -1819,6 +1850,10 @@ drain(Deadline)
 			drain(Deadline)
 	end
 .
+
+waited_for(busy, _Now) -> true;
+waited_for({new, Since}, Now) -> Now - Since < ?NEW_PATIENCE;
+waited_for(_Idle, _Now) -> false.
 
 %% Each connection notes whether it is waiting for a request or busy with one.
 -doc false.

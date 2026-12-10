@@ -319,11 +319,14 @@ ended windows are swept every `per` seconds.
 **Stopping** (`twbs:stop/0`, `proc_lib:stop/1`, a supervisor's shutdown, or
 a crash) goes through `terminate/2`:
 
-1. close the listen sockets, so no new connections come in;
-2. send `{twbs, stopping}` to busy connections, which answer with
-   `Connection: close`;
-3. wait up to `drain_timeout` for them to finish, then close the rest;
-4. delete the tables and the listener contexts, and forget the session
+1. close the listen sockets, so no new connections come in, and wait for
+   the acceptors to end, so a connection being handed over isn't missed;
+2. send `{twbs, stopping}` to busy connections, and to new ones that have
+   yet to send a request, which answer with `Connection: close`;
+3. close idle connections, and new ones quiet for a second (a browser's
+   preconnect, say);
+4. wait up to `drain_timeout` for the rest to finish, then close them;
+5. delete the tables and the listener contexts, and forget the session
    secret.
 
 **Code upgrades.** The server waits inside OTP's `gen_server`, and

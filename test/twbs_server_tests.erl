@@ -9,6 +9,9 @@
 
 -define(PORT, 8099).
 
+%% Started by stop_async/0 through ?MODULE.
+-export([stop_and_report/1]).
+
 %% ---------------------------------------------------------------------
 %% Options are checked before anything starts
 %% ---------------------------------------------------------------------
@@ -391,6 +394,71 @@ drain_timeout_test()
 	ok = twbs:stop(),
 	?assert(erlang:monotonic_time(millisecond) - Started < 700),
 	?assertEqual(closed, twbs_test_lib:await(slow, 5000))
+.
+
+%% A connection opened just before stop/0, whose request comes after it,
+%% is waited for like a busy one: its request is answered, with
+%% Connection: close, before stop/0 returns. The kept-alive one being
+%% closed shows that stop/0 has begun.
+drain_new_test()
+->
+	{ok, _} = twbs:start(#{port => ?PORT, routes => [{"/t", twbs_test_handler}]}),
+	Idle = twbs_test_lib:open(),
+	ok = twbs_test_lib:send_req(Idle, "GET", "/nope", []),
+	{404, _, _} = twbs_test_lib:recv_response(Idle),
+	Sock = twbs_test_lib:open(),
+	wait_for_count(2, 500),
+	Stopper = stop_async(),
+	?assertEqual({error, closed}, gen_tcp:recv(Idle, 0, 3000)),
+	ok = twbs_test_lib:send_req(Sock, "GET", "/t/csp", []),
+	{Status, Headers, Body} = twbs_test_lib:recv_response(Sock),
+	?assertEqual({200, <<"ok">>}, {Status, Body}),
+	?assertEqual(<<"close">>, twbs_test_lib:header("connection", Headers)),
+	?assertMatch({stopped, _}, stopped(Stopper))
+.
+
+%% One that sends nothing (a browser's preconnect, say) holds stop/0 up for
+%% a second at most, not the whole drain_timeout, and is then closed.
+drain_silent_test()
+->
+	{ok, _} = twbs:start(#{port => ?PORT, routes => [{"/t", twbs_test_handler}], limits => #{drain_timeout => 5000}}),
+	Sock = twbs_test_lib:open(),
+	wait_for_count(1, 500),
+	Stopper = stop_async(),
+	{stopped, Took} = stopped(Stopper),
+	?assert(Took < 2000),
+	?assertMatch({error, _}, gen_tcp:recv(Sock, 0, 1000))
+.
+
+%% twbs:stop/0 from a process of its own, which reports how long it took.
+stop_async() -> spawn_link(?MODULE, stop_and_report, [self()]).
+
+stop_and_report(Parent)
+->
+	Started = erlang:monotonic_time(millisecond),
+	ok = twbs:stop(),
+	Parent ! {self(), stopped, erlang:monotonic_time(millisecond) - Started}
+.
+
+stopped(Stopper)
+->
+	receive
+		{Stopper, stopped, Took} -> {stopped, Took}
+	after 6000 -> timeout
+	end
+.
+
+%% Waits until the server has Count connections, whatever their state.
+wait_for_count(Count, 0) -> error({connections, Count, ets:tab2list(twbs_connections)});
+wait_for_count(Count, Tries)
+->
+	case ets:info(twbs_connections, size) of
+		Count -> ok;
+		_
+		->
+			timer:sleep(10),
+			wait_for_count(Count, Tries - 1)
+	end
 .
 
 %% Waits, 10 ms at a time, until the server has Busy connections working

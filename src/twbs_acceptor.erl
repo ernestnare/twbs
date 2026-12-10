@@ -103,10 +103,12 @@ client_count(Client) -> ets:select_count(?CONNS, [{{'_', '_', Client}, [], [true
 
 drop_dead() -> _ = [ets:delete(?CONNS, Pid) || {Pid, _, _} <- ets:tab2list(?CONNS), not is_process_alive(Pid)], ok.
 
+%% A connection is new, with the time it came, until its first request:
+%% stopping waits a moment for that request, which is likely on its way.
 start_connection(Conn, Key, Client)
 ->
 	Pid = spawn(twbs_conn, connection, [Conn, Key]),
-	ets:insert(?CONNS, {Pid, idle, Client}),
+	ets:insert(?CONNS, {Pid, {new, erlang:monotonic_time(millisecond)}, Client}),
 	case give(Conn, Pid) of
 		ok -> ok;
 		error -> ets:delete(?CONNS, Pid)

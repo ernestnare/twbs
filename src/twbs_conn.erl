@@ -165,7 +165,6 @@ client_loop(Conn, Key)
 
 serve(Conn, Key, Ctx = #{scheme := Scheme, cors := Cors, limits := Limits})
 ->
-	twbs:mark(idle),
 	case read_request(Conn, Limits) of
 		%% The connection may have waited a while for this request: answer it
 		%% with the options as they are now.
@@ -206,7 +205,10 @@ answer(Conn, Key, Req0 = #{method := Method, headers := Headers}, KeepAlive0, Ct
 	Bytes = twbs_http:send_response(Conn, Method, Response, KeepAlive),
 	finished(Req, Response, Bytes, Started),
 	case {KeepAlive, Req} of
-		{true, _} -> ?MODULE:client_loop(Conn, Key);
+		{true, _}
+		->
+			twbs:mark(idle),
+			?MODULE:client_loop(Conn, Key);
 		%% An upload that was refused is still coming in.
 		{false, #{upload := _}} -> linger_close(Conn);
 		{false, _} -> sock_close(Conn)
