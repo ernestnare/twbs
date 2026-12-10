@@ -255,8 +255,9 @@ is checked against the operation it matches and converted (`params`,
   400. Response splitting (line breaks in a handler's headers) refused,
   and the framing headers are twbs's alone.
 - Bearer tokens compared as hashes, kept out of crash reports and
-  `sys:get_status/1`; `auth_failures` makes a client that keeps guessing
-  get 429 even with a good token.
+  `sys:get_status/1`; every refused token is an event and counted in
+  `/metrics`, and `auth_failures` makes a client that keeps guessing
+  get 429 even with a good token, with a warning in the log.
 - Sessions in a cookie signed with HMAC-SHA256: changed cookies count as
   none. CSRF tokens are signed, sent masked with fresh random bytes on
   every page (BREACH), and checked on every unsafe method with cookies.

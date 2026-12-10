@@ -98,7 +98,7 @@ dispatch_path(Req = #{method := Method}, Segments, Ctx = #{rate_limit := Rate}, 
 		->
 			case twbs_limits:rate_check(maps:get(client, Req, undefined), Rate) of
 				ok -> dispatch_allowed(Req, Ctx, Fmt);
-				{limited, Wait} -> twbs_limits:too_many_requests(maps:get(client, Req, undefined), Wait, Fmt)
+				{limited, Wait} -> twbs_limits:too_many_requests(maps:get(client, Req, undefined), Wait, requests, Fmt)
 			end
 	end
 .

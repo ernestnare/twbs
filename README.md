@@ -587,7 +587,7 @@ go in `config/sys.config`.
 | `hsts` | `false` | Strict-Transport-Security max-age, in seconds |
 | `compress` | `true` | gzip handler answers of 1 KB or more in a text type |
 | `trusted_proxies` | `[]` | proxies whose X-Forwarded-For/-Proto are believed |
-| `rate_limit` | `false` | `#{requests => 600, per => 60, auth_failures => 10}` |
+| `rate_limit` | `false` | `#{requests => 600, per => 60, auth_failures => 10}`; a lockout after `auth_failures` is logged |
 | `max_connections` | `1024` | open at once, in all |
 | `acceptors` | `10` | processes accepting connections on each port |
 | `hosts` | `#{}` | virtual hosts, each with its own `routes`, `docroot`, `auth`, `cache_control` |
@@ -632,8 +632,8 @@ is now.
 
 - **Health**: `GET /healthz` answers 200 `ok`. It's never rate limited.
 - **Metrics**: with `metrics => true`, `GET /metrics` gives request counts by
-  status class, durations, bytes sent, 429s, handler timeouts and open
-  connections, in Prometheus format. If the server is open to the network,
+  status class, durations, bytes sent, 429s, handler timeouts, refused
+  tokens and lockouts, and open connections, in Prometheus format. If the server is open to the network,
   put `/metrics` under an `auth` prefix.
 - **Logs**: messages go through `logger`, domain `[twbs]`. Each request is
   one line in domain `[twbs, access]`, which `access_log` writes to a file:
@@ -643,8 +643,9 @@ is now.
   written as `\xHH`, so a request can't forge fields or send escape codes
   to a terminal.
 - **Events**: `twbs_events:attach/4` hands you request start and stop,
-  handler crashes and timeouts, rate limits and refused connections, the
-  way the telemetry library does (`/metrics` is built on them):
+  handler crashes and timeouts, rate limits, refused tokens, lockouts and
+  refused connections, the way the telemetry library does (`/metrics` is
+  built on them):
 
   ```erlang
   twbs_events:attach(slow_requests, [[twbs, request, stop]], fun my_mod:handle_event/4, #{}).

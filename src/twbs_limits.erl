@@ -7,7 +7,7 @@ Part of twbs, not for use on its own; see `twbs`.
 
 %% For twbs's other modules.
 -export([auth_blocked/2, count_auth_failure/2, rate_check/2, rate_key/1, sweep/1,
-	too_many_requests/3]).
+	too_many_requests/4]).
 
 -include("../include/twbs.hrl").
 
@@ -44,14 +44,28 @@ auth_blocked(Client, #{auth_failures := Max, per := Per})
 	end
 .
 
+-doc """
+Counts a refused token. The failure that reaches auth_failures locks the
+client out until the window ends: that is logged, and is an event.
+""".
 count_auth_failure(_Client, false) -> ok;
 count_auth_failure(undefined, _Rate) -> ok;
-count_auth_failure(Client, #{per := Per})
+count_auth_failure(Client, #{per := Per, auth_failures := Max})
 ->
-	{Window, _Wait} = rate_window(Per),
+	{Window, Wait} = rate_window(Per),
 	Key = {auth, rate_key(Client), Window},
-	_ = (catch ets:update_counter(?RATES, Key, 1, {Key, 0})),
-	ok
+	case catch ets:update_counter(?RATES, Key, 1, {Key, 0}) of
+		Max -> locked_out(Client, Max, Wait);
+		_ -> ok
+	end
+.
+
+%% Once per client and window: the counter passes Max only once.
+locked_out(Client, Failures, Wait)
+->
+	Format = "twbs: ~s locked out of auth paths for ~B s after ~B refused tokens",
+	logger:warning(Format, [inet:ntoa(Client), Wait, Failures], ?LOG),
+	twbs_events:execute([twbs, auth, blocked], #{failures => Failures, seconds => Wait}, #{client => Client})
 .
 
 -doc """
@@ -70,9 +84,13 @@ rate_window(Per)
 	{Now div Per, Per - Now rem Per}
 .
 
-too_many_requests(Client, Wait, Fmt)
+-doc """
+The 429 for a client over a limit: Reason is requests (the rate limit)
+or auth_failures (locked out after refused tokens).
+""".
+too_many_requests(Client, Wait, Reason, Fmt)
 ->
-	twbs_events:execute([twbs, request, rate_limited], #{}, #{client => Client}),
+	twbs_events:execute([twbs, request, rate_limited], #{}, #{client => Client, reason => Reason}),
 	{429, Headers, Body} = twbs_http:error_page(429, Fmt),
 	{429, [{"Retry-After", integer_to_list(Wait)} | Headers], Body}
 .

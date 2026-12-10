@@ -27,14 +27,28 @@ check_auth(Req = #{headers := Headers}, Segments, #{auth := Auth, rate_limit := 
 		->
 			Client = maps:get(client, Req, undefined),
 			case {twbs_limits:auth_blocked(Client, Rate), Result} of
-				{{limited, Wait}, _} -> twbs_limits:too_many_requests(Client, Wait, Fmt);
+				{{limited, Wait}, _} -> twbs_limits:too_many_requests(Client, Wait, auth_failures, Fmt);
 				{ok, granted} -> ok;
 				{ok, denied}
 				->
+					refused(Req, Headers),
 					twbs_limits:count_auth_failure(Client, Rate),
 					unauthorized(Fmt)
 			end
 	end
+.
+
+%% An event for every refused token, so monitoring can see someone
+%% guessing. no_token is what a browser sends before it knows the path
+%% needs one; bad_token is a token that isn't one of the path's.
+refused(Req, Headers)
+->
+	Reason = case bearer_token(twbs_conn:header(<<"authorization">>, Headers)) of
+		undefined -> no_token;
+		_Token -> bad_token
+	end,
+	Meta = maps:with([method, path, client, request_id], Req),
+	twbs_events:execute([twbs, auth, failure], #{}, Meta#{reason => Reason})
 .
 
 -doc """

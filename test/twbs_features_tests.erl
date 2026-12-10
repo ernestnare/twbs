@@ -132,16 +132,45 @@ rate_limit()
 
 login_options() -> #{rate_limit => #{per => 3600, auth_failures => 2}, auth => [{"/t/private", ["secret"]}]}.
 
+-define(AUTH_EVENTS, [[twbs, auth, failure], [twbs, auth, blocked], [twbs, request, rate_limited]]).
+
+%% Every refused token is an event; reaching auth_failures is one more,
+%% and a warning in the log; the 429s after it say why.
 login_limit()
+->
+	ok = twbs_events:attach(test_auth, ?AUTH_EVENTS, fun ?MODULE:forward_event/4, self()),
+	ok = twbs_test_lib:capture_logs(),
+	try
+		login_checks()
+	after
+		ok = twbs_events:detach(test_auth),
+		twbs_test_lib:stop_capture()
+	end,
+	?assertMatch({error, {bad_rate_limit, per}}, twbs:start(#{rate_limit => #{per => 0}})),
+	?assertMatch({error, {unknown_rate_limit, burst}}, twbs:start(#{rate_limit => #{burst => 1}}))
+.
+
+login_checks()
 ->
 	?assertMatch({200, _, _}, req("GET", "/t/private", [?SECRET])),
 	?assertMatch({401, _, _}, req("GET", "/t/private", [{"Authorization", "Bearer guess1"}])),
+	Guess = #{reason => bad_token, method => 'GET', path => <<"/t/private">>, client => {127, 0, 0, 1}},
+	{[twbs, auth, failure], #{}, GuessMeta} = next_event(),
+	?assertEqual(Guess, maps:with(maps:keys(Guess), GuessMeta)),
+	?assertMatch(#{request_id := _}, GuessMeta),
 	?assertMatch({401, _, _}, req("GET", "/t/private")),
+	?assertMatch({[twbs, auth, failure], _, #{reason := no_token}}, next_event()),
+	{[twbs, auth, blocked], #{failures := 2, seconds := Seconds}, #{client := {127, 0, 0, 1}}} = next_event(),
+	?assert(Seconds > 0 andalso Seconds =< 3600),
+	?assertMatch({warning, _}, twbs_test_lib:logged(<<"127.0.0.1 locked out">>, 2000)),
 	?assertMatch({429, _, _}, req("GET", "/t/private", [?SECRET])),
+	?assertMatch({[twbs, request, rate_limited], _, #{reason := auth_failures}}, next_event()),
+	%% One lockout per window: further guesses are refused, not counted again.
+	?assertMatch({429, _, _}, req("GET", "/t/private", [{"Authorization", "Bearer guess2"}])),
+	?assertMatch({[twbs, request, rate_limited], _, #{reason := auth_failures}}, next_event()),
 	%% Paths without auth are still open to the client.
 	?assertMatch({200, _, _}, req("GET", "/t/public")),
-	?assertMatch({error, {bad_rate_limit, per}}, twbs:start(#{rate_limit => #{per => 0}})),
-	?assertMatch({error, {unknown_rate_limit, burst}}, twbs:start(#{rate_limit => #{burst => 1}}))
+	?assertEqual(timeout, next_event())
 .
 
 ipv6_options()
@@ -249,13 +278,33 @@ metrics()
 		<<"twbs_response_bytes_total ">>,
 		<<"twbs_rate_limited_total ">>,
 		<<"twbs_handler_timeouts_total ">>,
+		<<"twbs_auth_failures_total{reason=\"no_token\"} ">>,
+		<<"twbs_auth_failures_total{reason=\"bad_token\"} ">>,
+		<<"twbs_auth_lockouts_total ">>,
 		<<"twbs_open_connections 1\n">>]]
 .
 
+%% The counters belong to the VM, so only how much they grow is checked.
 metrics_auth()
 ->
+	NoToken = <<"twbs_auth_failures_total{reason=\"no_token\"}">>,
+	BadToken = <<"twbs_auth_failures_total{reason=\"bad_token\"}">>,
+	{200, _, Before} = req("GET", "/metrics", [?SECRET]),
 	?assertMatch({401, _, _}, req("GET", "/metrics")),
-	?assertMatch({200, _, _}, req("GET", "/metrics", [?SECRET]))
+	?assertMatch({401, _, _}, req("GET", "/metrics", [{"Authorization", "Bearer guess"}])),
+	?assertMatch({401, _, _}, req("GET", "/metrics", [{"Authorization", "Bearer guess"}])),
+	{200, _, After} = req("GET", "/metrics", [?SECRET]),
+	?assertEqual(1, metric(After, NoToken) - metric(Before, NoToken)),
+	?assertEqual(2, metric(After, BadToken) - metric(Before, BadToken))
+.
+
+%% The value on the line for Name in a /metrics page.
+metric(Body, Name)
+->
+	Size = byte_size(Name),
+	Lines = binary:split(Body, <<"\n">>, [global]),
+	[Value] = [Value || <<Line:Size/binary, " ", Value/binary>> <- Lines, Line =:= Name],
+	binary_to_integer(Value)
 .
 
 %% ---------------------------------------------------------------------

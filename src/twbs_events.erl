@@ -23,9 +23,18 @@ the crash logged, so it can't break requests.
                              #{method, path, scheme, client, request_id, status}
 [twbs, handler, exception]   #{}  #{module, kind, reason, stacktrace}
 [twbs, handler, timeout]     #{timeout}  #{module}
-[twbs, request, rate_limited]  #{}  #{client}
+[twbs, request, rate_limited]  #{}  #{client, reason => requests | auth_failures}
+[twbs, auth, failure]        #{}  #{method, path, client, request_id, reason => no_token | bad_token}
+[twbs, auth, blocked]        #{failures, seconds}  #{client}
 [twbs, connection, refused]  #{}  #{reason => max_connections | max_client_connections}
 ```
+
+`[twbs, auth, failure]` comes for every 401 on an auth path. no_token is
+what browsers send before they know a path needs a token, so watch
+bad_token for someone guessing. `[twbs, auth, blocked]` comes once, when
+a client reaches the rate limit's auth_failures and is locked out of
+auth paths for the seconds left in the window; it is logged as a warning
+too.
 
 Durations convert with `erlang:convert_time_unit(D, native, millisecond)`.
 """.
