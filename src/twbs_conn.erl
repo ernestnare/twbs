@@ -9,7 +9,7 @@ Part of twbs, not for use on its own; see `twbs`.
 
 %% For twbs's other modules.
 -export([accept/2, connection/2, context/1, deadline/1, draining/0, header/2, header_key/1, linger_close/1,
-	peer/1, peer_ip/1, send_continue/2, sock_close/1, sock_recv/3, sock_send/2, sock_setopts/2,
+	peer/1, peer_ip/1, send_continue/3, sock_close/1, sock_recv/3, sock_send/2, sock_setopts/2,
 	time_left/1, trusted/2]).
 
 %% Started or called through ?MODULE, so that running processes move on to
@@ -242,7 +242,13 @@ framing(Response, _Req) -> Response.
 
 closes({_Status, _Headers, {stream, _Producer, close}}) -> true;
 closes({_Status, _Headers, {websocket, _Module, _Arg, _Opts}}) -> true;
-closes(_Response) -> false.
+%% The Connection header is twbs's to send, but a handler's Connection:
+%% close still ends the connection after its answer.
+closes({_Status, Headers, _Body})
+->
+	Values = [Value || {Name, Value} <- Headers, header_key(Name) =:= <<"connection">>],
+	lists:member(<<"close">>, connection_tokens(Values))
+.
 
 -doc """
 Has the server, while stopping, told this connection to finish? The
@@ -445,35 +451,49 @@ ip_number(Ip)
 %% Returns {ok, Req, KeepAlive}; {error, HttpStatus, Headers} for requests
 %% we answer with an error page (Headers decide between HTML and JSON); or
 %% {error, Reason} when the connection is gone or sat idle too long.
-read_request(Conn, Limits = #{idle_timeout := Idle})
+read_request(Conn, Limits) -> read_request(Conn, Limits, 1).
+
+%% One empty line before the request line is skipped (RFC 9112, 2.2): some
+%% clients send a line end after a POST body.
+read_request(Conn, Limits = #{idle_timeout := Idle}, Blanks)
 ->
 	case sock_recv(Conn, 0, Idle) of
 		{ok, {http_request, Method, Uri, Version}}
 		->
 			twbs:mark(busy),
 			read_after_request_line(Conn, {Method, Uri, Version}, Limits);
+		{ok, {http_error, Line}} when Blanks > 0, Line =:= <<"\r\n">> orelse Line =:= <<"\n">>
+		->
+			read_request(Conn, Limits, Blanks - 1);
 		{ok, {http_error, _}} -> {error, 400, []};
 		{error, emsgsize} -> {error, 414, []};
 		{error, Reason} -> {error, Reason}
 	end
 .
 
-%% A request line over max_header_size gets 414; then the headers, which
-%% share that limit with it.
-read_after_request_line(Conn, Line = {Method, Uri, _Version}, Limits)
+%% A version other than HTTP/1.x gets 505, and a request line over
+%% max_header_size 414; then the headers, which share that limit with it.
+read_after_request_line(Conn, {Method, Uri, Version0}, Limits)
 ->
 	#{max_header_size := Max, header_timeout := Timeout} = Limits,
-	case request_line_size(Method, Uri) of
-		Size when Size > Max -> {error, 414, []};
-		Size
+	case {http_version(Version0), request_line_size(Method, Uri)} of
+		{error, _} -> {error, 505, []};
+		{_, Size} when Size > Max -> {error, 414, []};
+		{Version, Size}
 		->
 			case read_headers(Conn, [], 0, Size, deadline(Timeout), Limits) of
-				{ok, Headers} -> read_rest(Conn, Line, Headers, Limits);
+				{ok, Headers} -> read_rest(Conn, {Method, Uri, Version}, Headers, Limits);
 				{error, Status} when is_integer(Status) -> {error, Status, []};
 				HeaderError -> HeaderError
 			end
 	end
 .
+
+%% A later HTTP/1.x is answered as HTTP/1.1, the highest this server knows
+%% (RFC 9110, 2.5). HTTP/0.9 and HTTP/2 and up aren't spoken here.
+http_version({1, 0}) -> {1, 0};
+http_version({1, Minor}) when Minor >= 1 -> {1, 1};
+http_version(_Version) -> error.
 
 %% A rough count of the request line's bytes, for max_header_size.
 request_line_size(Method, Uri) -> byte_size(term_text(Method)) + uri_size(Uri) + 12.
@@ -492,7 +512,7 @@ read_rest(Conn, {Method, Uri, Version}, Headers, Limits = #{body_timeout := Body
 	case check_headers(Version, Headers) of
 		ok
 		->
-			case read_body(Conn, Headers, deadline(BodyTimeout), Limits) of
+			case read_body(Conn, Version, Headers, deadline(BodyTimeout), Limits) of
 				{ok, Body}
 				->
 					Req = request(Conn, Method, Uri, Headers, Body),
@@ -518,29 +538,53 @@ request(Conn, Method, Uri, Headers, Body)
 		path => Path,
 		query => parse_query(Query),
 		query_string => Query,
-		headers => Headers,
+		headers => target_host(Uri, Headers),
 		body => Body,
 		peer => peer(Conn)}
 .
 
-%% An HTTP/1.1 request needs exactly one Host header, and no request may
-%% have two (RFC 9112, 3.2). An Expect other than 100-continue can't be met
-%% (RFC 9110, 10.1.1). Content-Length and Transfer-Encoding may each come
-%% only once: a proxy in front that reads the other copy than twbs does
-%% would see a different request boundary, which is how request smuggling
-%% works (RFC 9112, 6.3).
+%% A request sent in absolute-form (GET http://host/path) names its host
+%% in the request line, and that wins over the Host header (RFC 9112,
+%% 3.2.2), so virtual hosts and redirects see the same host.
+target_host({absoluteURI, _Scheme, Host, Port, _Path}, Headers)
+->
+	Authority = case Port of
+		undefined -> Host;
+		_ -> <<Host/binary, ":", (integer_to_binary(Port))/binary>>
+	end,
+	[{<<"host">>, Authority} | lists:keydelete(<<"host">>, 1, Headers)]
+;
+target_host(_Uri, Headers) -> Headers.
+
+%% An HTTP/1.1 request needs exactly one Host header, no request may have
+%% two, and one that isn't a host gets 400 too (RFC 9112, 3.2). An Expect
+%% other than 100-continue can't be met (RFC 9110, 10.1.1).
+%% Content-Length and Transfer-Encoding may each come only once: a proxy
+%% in front that reads the other copy than twbs does would see a different
+%% request boundary, which is how request smuggling works (RFC 9112, 6.3).
+%% HTTP/1.0 has no Transfer-Encoding, so one there may have come past a
+%% proxy that didn't read it: its framing can't be trusted (RFC 9112, 6.1).
 check_headers(Version, Headers)
 ->
-	Hosts = count(<<"host">>, Headers),
+	Hosts = [Host || {<<"host">>, Host} <- Headers],
 	Framing = max(count(<<"content-length">>, Headers), count(<<"transfer-encoding">>, Headers)),
-	case {Version, Hosts, Framing, expect_ok(header(<<"expect">>, Headers))} of
-		{{1, 1}, Count, _, _} when Count =/= 1 -> {error, 400};
-		{_, Count, _, _} when Count > 1 -> {error, 400};
-		{_, _, Copies, _} when Copies > 1 -> {error, 400};
-		{_, _, _, false} -> {error, 417};
-		_ -> ok
+	Bad = [
+		Version =:= {1, 1} andalso length(Hosts) =/= 1,
+		length(Hosts) > 1,
+		not lists:all(fun valid_host/1, Hosts),
+		Framing > 1,
+		Version =:= {1, 0} andalso header(<<"transfer-encoding">>, Headers) =/= undefined],
+	case {lists:member(true, Bad), expect_ok(header(<<"expect">>, Headers))} of
+		{true, _} -> {error, 400};
+		{false, false} -> {error, 417};
+		{false, true} -> ok
 	end
 .
+
+%% uri-host [":" port] (RFC 9110, 7.2): a name or IPv4 address, or an IPv6
+%% address in brackets, then maybe a port. Empty is allowed, for a target
+%% without a host.
+valid_host(Host) -> re:run(Host, ?HOST_PATTERN, [{capture, none}]) =:= match.
 
 count(Name, Headers) -> length([Value || {Key, Value} <- Headers, Key =:= Name]).
 
@@ -568,16 +612,32 @@ read_headers(_Conn, _Acc, _Count, Bytes, _Deadline, #{max_header_size := Max}) w
 read_headers(Conn, Acc, Count, Bytes, Deadline, Limits)
 ->
 	case sock_recv(Conn, 0, time_left(Deadline)) of
-		{ok, {http_header, _, Name0, _, Value}}
+		{ok, {http_header, _, Name0, _, Value0}}
 		->
 			Name = header_name(Name0),
-			Size = byte_size(Name) + byte_size(Value) + 4,
-			read_headers(Conn, [{Name, Value} | Acc], Count + 1, Bytes + Size, Deadline, Limits);
+			Size = byte_size(Name) + byte_size(Value0) + 4,
+			case field_value(Value0) of
+				{ok, Value} -> read_headers(Conn, [{Name, Value} | Acc], Count + 1, Bytes + Size, Deadline, Limits);
+				error -> {error, 400}
+			end;
 		{ok, http_eoh} -> {ok, Acc};
 		{ok, {http_error, _}} -> {error, 400};
 		{error, timeout} -> {error, 408};
 		{error, emsgsize} -> {error, 431};
 		{error, Reason} -> {error, Reason}
+	end
+.
+
+%% CR, LF and NUL have no place in a value, and parsers disagree on what
+%% they mean: a lone CR, a NUL, or a value folded onto the next line (which
+%% the VM's parser hands over with its line break) gets 400 (RFC 9110,
+%% 5.5; RFC 9112, 5.2). Blanks around the value aren't part of it (RFC
+%% 9112, 5.1).
+field_value(Value)
+->
+	case binary:match(Value, [<<"\r">>, <<"\n">>, <<0>>]) of
+		nomatch -> {ok, twbs_text:trim(Value)};
+		_ -> error
 	end
 .
 
@@ -597,7 +657,7 @@ header(Name, Headers)
 %% The http_bin parser stops after the headers. For a body, switch the
 %% socket to raw (and line mode for chunk sizes), read the body, then
 %% switch back so the next request on this connection is parsed again.
-read_body(Conn, Headers, Deadline, #{max_body := MaxBody, max_upload := MaxUpload})
+read_body(Conn, Version, Headers, Deadline, #{max_body := MaxBody, max_upload := MaxUpload})
 ->
 	case {header(<<"transfer-encoding">>, Headers), header(<<"content-length">>, Headers)} of
 		{undefined, undefined} -> {ok, <<>>};
@@ -605,7 +665,7 @@ read_body(Conn, Headers, Deadline, #{max_body := MaxBody, max_upload := MaxUploa
 		->
 			case content_length(LenBin) of
 				{ok, 0} -> {ok, <<>>};
-				{ok, Len} when Len =< MaxBody -> recv_body(Conn, Headers, {length, Len}, Deadline);
+				{ok, Len} when Len =< MaxBody -> recv_body(Conn, Version, Headers, {length, Len}, Deadline);
 				{ok, Len} when Len =< MaxUpload -> {upload, Len};
 				{ok, _} -> {error, 413};
 				error -> {error, 400}
@@ -613,7 +673,7 @@ read_body(Conn, Headers, Deadline, #{max_body := MaxBody, max_upload := MaxUploa
 		{Encoding, undefined}
 		->
 			case twbs_text:lower(twbs_text:trim(Encoding)) of
-				<<"chunked">> -> recv_body(Conn, Headers, {chunked, MaxBody}, Deadline);
+				<<"chunked">> -> recv_body(Conn, Version, Headers, {chunked, MaxBody}, Deadline);
 				_ -> {error, 501}
 			end;
 		_
@@ -640,9 +700,9 @@ digit(Char) -> Char >= $0 andalso Char =< $9.
 hex_digit(Char) -> digit(Char) orelse (Char >= $a andalso Char =< $f) orelse (Char >= $A andalso Char =< $F).
 
 %% How is {length, Len} for a Content-Length body or {chunked, MaxBody}.
-recv_body(Conn, Headers, How, Deadline)
+recv_body(Conn, Version, Headers, How, Deadline)
 ->
-	send_continue(Conn, Headers),
+	send_continue(Conn, Version, Headers),
 	Result = read_body_as(How, Conn, Deadline),
 	_ = sock_setopts(Conn, [{packet, http_bin}]),
 	case Result of
@@ -654,8 +714,12 @@ recv_body(Conn, Headers, How, Deadline)
 read_body_as({length, Len}, Conn, Deadline) -> read_exact(Conn, Len, Deadline);
 read_body_as({chunked, MaxBody}, Conn, Deadline) -> read_chunks(Conn, [], 0, Deadline, MaxBody).
 
--doc "Clients such as curl wait for this before sending a larger body.".
-send_continue(Conn, Headers)
+-doc """
+Clients such as curl wait for this before sending a larger body. HTTP/1.0
+has no 100 Continue, so there the expectation is ignored (RFC 9110,
+10.1.1).
+""".
+send_continue(Conn, {1, 1}, Headers)
 ->
 	case header(<<"expect">>, Headers) of
 		undefined -> ok;
@@ -666,7 +730,8 @@ send_continue(Conn, Headers)
 				_ -> ok
 			end
 	end
-.
+;
+send_continue(_Conn, _Version, _Headers) -> ok.
 
 read_exact(Conn, Len, Deadline)
 ->
@@ -739,6 +804,8 @@ skip_trailers(Conn, Body, Count, Deadline)
 
 request_path({abs_path, Path}) -> Path;
 request_path({absoluteURI, _, _, _, Path}) -> Path;
+%% OPTIONS * asks about the server rather than one resource.
+request_path('*') -> <<"*">>;
 request_path(_) -> undefined.
 
 %% <<"/a/b?x=1#top">> -> {<<"/a/b">>, <<"x=1">>}
@@ -775,12 +842,17 @@ printable(Path) -> Path.
 %% Connection is a list of tokens, maybe spread over several headers.
 keep_alive(Version, Headers)
 ->
-	Values = [Value || {<<"connection">>, Value} <- Headers],
-	Split = [Token || Value <- Values, Token <- binary:split(Value, <<",">>, [global])],
-	Tokens = [twbs_text:lower(twbs_text:trim(Token)) || Token <- Split],
+	Tokens = connection_tokens([Value || {<<"connection">>, Value} <- Headers]),
 	Close = lists:member(<<"close">>, Tokens),
 	case Version of
 		{1, 1} -> not Close;
 		_ -> lists:member(<<"keep-alive">>, Tokens) andalso not Close
 	end
+.
+
+%% "keep-alive, Upgrade" -> [<<"keep-alive">>, <<"upgrade">>]
+connection_tokens(Values)
+->
+	Split = [Token || Value <- Values, Token <- binary:split(iolist_to_binary(Value), <<",">>, [global])],
+	[twbs_text:lower(twbs_text:trim(Token)) || Token <- Split]
 .

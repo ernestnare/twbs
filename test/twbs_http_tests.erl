@@ -63,6 +63,9 @@ tests(Ctx)
 		{"chunked upload", ?_test(chunked())},
 		{"body limits and encodings", ?_test(bodies())},
 		{"Host and Expect rules", ?_test(host_and_expect())},
+		{"field values, versions and methods (RFC 9110, 9112)", ?_test(message_rules())},
+		{"handlers can't change the framing", ?_test(handler_framing())},
+		{"If-Match and If-Unmodified-Since", ?_test(preconditions())},
 		{"keep-alive", ?_test(keep_alive())},
 		{"JSON errors for JSON clients", ?_test(json_errors())},
 		{"openapi.json marks protected paths", ?_test(openapi())},
@@ -104,7 +107,9 @@ last_modified()
 	{200, Headers, _} = req("GET", "/page.txt"),
 	Date = header("last-modified", Headers),
 	?assertMatch({304, _, _}, req("GET", "/page.txt", [{"If-Modified-Since", Date}])),
-	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"If-Modified-Since", "Sat, 01 Jan 2000 00:00:00 GMT"}]))
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"If-Modified-Since", "Sat, 01 Jan 2000 00:00:00 GMT"}])),
+	%% The older date forms count too.
+	?assertMatch({304, _, _}, req("GET", "/page.txt", [{"If-Modified-Since", "Fri Dec 31 23:59:59 2100"}]))
 .
 
 ranges()
@@ -112,6 +117,8 @@ ranges()
 	{206, Headers, Body} = req("GET", "/page.txt", [{"Range", "bytes=0-9"}]),
 	?assertEqual(<<"hello twbs">>, Body),
 	?assertEqual(<<"bytes 0-9/4400">>, header("content-range", Headers)),
+	%% The unit is compared without case.
+	?assertMatch({206, _, <<"hello twbs">>}, req("GET", "/page.txt", [{"Range", "Bytes=0-9"}])),
 	?assertMatch({206, _, <<"twbs ">>}, req("GET", "/page.txt", [{"Range", "bytes=-5"}])),
 	?assertMatch({416, _, _}, req("GET", "/page.txt", [{"Range", "bytes=99999-"}])),
 	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"Range", "bytes=0-1,5-6"}])),
@@ -244,7 +251,110 @@ host_and_expect()
 	?assertMatch({400, _, _}, raw(<<"GET / HTTP/1.1\r\nConnection: close\r\n\r\n">>)),
 	?assertMatch({400, _, _}, raw(<<"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: close\r\n\r\n">>)),
 	?assertMatch({200, _, _}, raw(<<"GET / HTTP/1.0\r\n\r\n">>)),
-	?assertMatch({417, _, _}, raw(<<"GET / HTTP/1.1\r\nHost: x\r\nExpect: nope\r\nConnection: close\r\n\r\n">>))
+	?assertMatch({417, _, _}, raw(<<"GET / HTTP/1.1\r\nHost: x\r\nExpect: nope\r\nConnection: close\r\n\r\n">>)),
+	%% A Host must be a host, with maybe a port; empty is allowed.
+	[?assertMatch({400, _, _}, get_with_host(Host)) || Host <- ["a b", "a/b", "a@b", "[::1", "a:b"]],
+	[?assertMatch({200, _, _}, get_with_host(Host)) || Host <- ["", "a.test", "a.test:80", "[::1]:80", "127.0.0.1"]],
+	%% 100-continue: sent despite blanks around it, never to HTTP/1.0.
+	Body = <<"Content-Length: 2\r\nConnection: close\r\n\r\nhi">>,
+	?assertMatch({100, _, _}, raw([<<"POST /t/x HTTP/1.1\r\nHost: x\r\nExpect: 100-continue \r\n">>, Body])),
+	?assertMatch({200, _, _}, raw([<<"POST /t/x HTTP/1.0\r\nExpect: 100-continue\r\n">>, Body]))
+.
+
+get_with_host(Host) -> raw([<<"GET / HTTP/1.1\r\nHost: ">>, Host, <<"\r\nConnection: close\r\n\r\n">>]).
+
+%% Field values may not hold CR, LF or NUL, a folded line included; blanks
+%% around a value aren't part of it. HTTP/1.x only, a later 1.x read as
+%% 1.1. One empty line before a request is skipped. Methods twbs doesn't
+%% know get 501, OPTIONS * the server's, and absolute-form names the host.
+message_rules()
+->
+	Get = <<"GET /t/headers HTTP/1.1\r\nHost: x\r\nConnection: close\r\n">>,
+	BadValues = [<<"X: one\r\n two">>, <<"X: a\rb">>, <<"X: a", 0, "b">>],
+	[?assertMatch({400, _, _}, raw([Get, Value, <<"\r\n\r\n">>])) || Value <- BadValues],
+	{200, _, Echo} = raw([Get, <<"X-Blank:   padded\t \r\n\r\n">>]),
+	?assertMatch(#{<<"x-blank">> := <<"padded">>}, json:decode(Echo)),
+	?assertMatch({505, _, _}, raw(<<"GET / HTTP/2.0\r\nHost: x\r\n\r\n">>)),
+	?assertMatch({505, _, _}, raw(<<"GET /\r\n\r\n">>)),
+	%% HTTP/1.2 keeps the connection open, as HTTP/1.1 does.
+	Sock = twbs_test_lib:open(),
+	ok = gen_tcp:send(Sock, <<"GET / HTTP/1.2\r\nHost: x\r\n\r\n">>),
+	{200, Later, _} = twbs_test_lib:recv_response(Sock),
+	ok = gen_tcp:close(Sock),
+	?assertEqual(<<"keep-alive">>, header("connection", Later)),
+	?assertMatch({400, _, _}, raw(<<"GET / HTTP/1.2\r\nConnection: close\r\n\r\n">>)),
+	?assertMatch({200, _, _}, raw(<<"\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>)),
+	?assertMatch({400, _, _}, raw(<<"\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>)),
+	%% 405 for methods HTTP defines, 501 for others.
+	?assertMatch({405, _, _}, raw(<<"DELETE / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>)),
+	?assertMatch({501, _, _}, raw(<<"BREW / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>)),
+	?assertMatch({501, _, _}, raw(<<"get / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>)),
+	?assertMatch({501, _, _}, raw(<<"CONNECT x:443 HTTP/1.1\r\nHost: x:443\r\nConnection: close\r\n\r\n">>)),
+	{200, Options, <<>>} = raw(<<"OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>),
+	?assertNotEqual(undefined, header("allow", Options)),
+	?assertMatch({400, _, _}, raw(<<"GET * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n">>)),
+	Absolute = <<"GET http://a.test:81/t/headers HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n">>,
+	{200, _, Seen} = raw(Absolute),
+	?assertMatch(#{<<"host">> := <<"a.test:81">>}, json:decode(Seen)),
+	%% HTTP/1.0 has no Transfer-Encoding: its framing can't be trusted.
+	Chunked10 = <<"POST /t/x HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n">>,
+	?assertMatch({400, _, _}, raw(Chunked10))
+.
+
+%% Content-Length, Transfer-Encoding and Connection are twbs's; a
+%% handler's Connection: close still closes. A 205 has no content.
+handler_framing()
+->
+	{200, Headers, Body} = raw(<<"GET /t/framing HTTP/1.1\r\nHost: x\r\n\r\n">>),
+	?assertEqual(<<"hello">>, Body),
+	Names = [<<"content-length">>, <<"transfer-encoding">>, <<"connection">>, <<"date">>],
+	?assertEqual([1, 0, 1, 1], [length([Name || {Key, _} <- Headers, Key =:= Name]) || Name <- Names]),
+	?assertEqual(<<"5">>, header("content-length", Headers)),
+	?assertEqual(<<"close">>, header("connection", Headers)),
+	?assertEqual(<<"Thu, 01 Jan 2026 00:00:00 GMT">>, header("date", Headers)),
+	{205, Reset, <<>>} = req("GET", "/t/reset"),
+	?assertEqual(<<"0">>, header("content-length", Reset))
+.
+
+%% If-Match (strong comparison), else If-Unmodified-Since, fail with 412
+%% before If-None-Match and If-Modified-Since are looked at.
+preconditions()
+->
+	{200, Headers, _} = req("GET", "/page.txt"),
+	ETag = header("etag", Headers),
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"If-Match", ETag}])),
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"If-Match", ["\"other\", ", ETag]}])),
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"If-Match", "*"}])),
+	?assertMatch({412, _, _}, req("GET", "/page.txt", [{"If-Match", "\"other\""}])),
+	?assertMatch({412, _, _}, req("GET", "/page.txt", [{"If-Match", [<<"W/">>, ETag]}])),
+	?assertMatch({412, _, _}, req("GET", "/page.txt", [{"If-Match", "\"other\""}, {"If-None-Match", ETag}])),
+	LongAgo = {"If-Unmodified-Since", "Sat, 01 Jan 2000 00:00:00 GMT"},
+	?assertMatch({412, _, _}, req("GET", "/page.txt", [LongAgo])),
+	%% If-Match present: If-Unmodified-Since is ignored.
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [LongAgo, {"If-Match", ETag}])),
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"If-Unmodified-Since", "Fri, 31 Dec 2100 00:00:00 GMT"}])),
+	?assertMatch({200, _, _}, req("GET", "/page.txt", [{"If-Unmodified-Since", "not a date"}]))
+.
+
+%% All three date forms (RFC 9110, 5.6.7); a two-digit year more than 50
+%% years ahead is in the past century.
+http_dates_test()
+->
+	Sunday = {ok, 784111777},
+	?assertEqual(Sunday, twbs_http:parse_http_date(<<"Sun, 06 Nov 1994 08:49:37 GMT">>)),
+	?assertEqual(Sunday, twbs_http:parse_http_date(<<"Sunday, 06-Nov-94 08:49:37 GMT">>)),
+	?assertEqual(Sunday, twbs_http:parse_http_date(<<"Sun Nov  6 08:49:37 1994">>)),
+	{{Year, _, _}, _} = calendar:universal_time(),
+	Soon = integer_to_binary((Year + 10) rem 100),
+	{ok, Later} = twbs_http:parse_http_date(<<"Monday, 01-Jan-", Soon/binary, " 00:00:00 GMT">>),
+	?assert(Later > erlang:system_time(second)),
+	Bad = [
+		<<"Sun, 31 Feb 1994 08:49:37 GMT">>,
+		<<"Sun, 06 Nov 1994 25:49:37 GMT">>,
+		<<"Sun, 06 Foo 1994 08:49:37 GMT">>,
+		<<"yesterday">>],
+	[?assertEqual(error, twbs_http:parse_http_date(Date)) || Date <- Bad],
+	?assertEqual(error, twbs_http:parse_http_date(undefined))
 .
 
 keep_alive()

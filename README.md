@@ -289,6 +289,11 @@ beats `/users/:id`). The request map holds:
 
 A handler that crashes, returns something else, or takes longer than
 `handler_timeout` gets the client a 500 or 504, and the error is logged.
+`Content-Length`, `Transfer-Encoding` and `Connection` are twbs's to send,
+as only it knows how the body goes out; a handler's copies are dropped,
+but a handler's `Connection: close` still closes the connection after
+the answer. A handler's `Date` or `Server` replaces twbs's, and a 205
+goes out without its body.
 Routes can also be given at start: `twbs:start(#{routes => [{"/hello", hello}]})`.
 
 `src/users_api.erl` is a complete REST example: users stored in DETS, with

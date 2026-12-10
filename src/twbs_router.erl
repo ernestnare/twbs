@@ -26,6 +26,13 @@ Part of twbs, not for use on its own; see `twbs`.
 Only plain HTTP is redirected: behind a proxy that says the request came
 in over HTTPS, redirecting would loop forever.
 """.
+dispatch(#{method := 'OPTIONS', path := <<"*">>}, _Ctx) -> {200, [{"Allow", ?SERVER_METHODS}], <<>>};
+dispatch(#{path := <<"*">>, headers := Headers}, _Ctx) -> twbs_http:error_page(400, twbs_http:error_format(Headers));
+%% CONNECT asks for a tunnel, which only a proxy makes.
+dispatch(#{method := <<"CONNECT">>, headers := Headers}, _Ctx)
+->
+	twbs_http:error_page(501, twbs_http:error_format(Headers))
+;
 dispatch(Req, Ctx) -> dispatch_host(Req, for_host(Req, Ctx)).
 
 dispatch_host(Req = #{scheme := http}, #{redirect := TlsPort}) when is_integer(TlsPort)
@@ -259,7 +266,7 @@ spool_upload(Req, Conn, Len, Headers, Timeout, File)
 	case file:open(File, [write, raw, binary]) of
 		{ok, Fd}
 		->
-			_ = twbs_conn:send_continue(Conn, Headers),
+			_ = twbs_conn:send_continue(Conn, maps:get(version, Req), Headers),
 			_ = twbs_conn:sock_setopts(Conn, [{packet, raw}]),
 			Result = spool(Conn, Fd, Len, twbs_conn:deadline(Timeout)),
 			_ = file:close(Fd),

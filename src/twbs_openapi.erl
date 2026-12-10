@@ -30,7 +30,7 @@ builtin([<<"docs">>], #{openapi := Info}) when Info =/= false -> {ok, docs};
 builtin(_Segments, _Ctx) -> none.
 
 serve_builtin(Method, Page, Ctx, _Fmt) when Method =:= 'GET'; Method =:= 'HEAD' -> builtin_page(Page, Ctx);
-serve_builtin(_Method, _Page, _Ctx, Fmt) -> twbs_static:method_not_allowed(Fmt).
+serve_builtin(Method, _Page, _Ctx, Fmt) -> twbs_static:method_not_allowed(Method, Fmt).
 
 builtin_page(health, _Ctx) -> {200, [{"Content-Type", "text/plain"}, {"Cache-Control", "no-store"}], <<"ok\n">>};
 builtin_page(metrics, _Ctx)

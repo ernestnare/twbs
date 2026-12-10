@@ -13,6 +13,18 @@ handle(#{path_info := [<<"crash">>]}) -> error(boom);
 handle(#{path_info := [<<"csp">>]}) -> {200, [{"content-security-policy", "img-src *"}], <<"ok">>};
 handle(#{path_info := [<<"shared">>]}) -> {200, [{"cross-origin-resource-policy", "cross-origin"}], <<"ok">>};
 handle(#{path_info := [<<"camera">>]}) -> {200, [{"permissions-policy", "camera=(self)"}], <<"ok">>};
+%% Headers that are twbs's to send, and a 205 with a body it mustn't have.
+handle(#{path_info := [<<"framing">>]})
+->
+	Own = [
+		{"Content-Length", "99"},
+		{"Transfer-Encoding", "chunked"},
+		{"Connection", "close"},
+		{"Date", "Thu, 01 Jan 2026 00:00:00 GMT"}],
+	{200, Own, <<"hello">>}
+;
+handle(#{path_info := [<<"reset">>]}) -> {205, [], <<"not sent">>};
+handle(#{path_info := [<<"headers">>], headers := Headers}) -> {200, ?JSON, json:encode(maps:from_list(Headers))};
 handle(#{path_info := [<<"frame">>]}) -> {200, [{"X-Frame-Options", "SAMEORIGIN"}], <<"ok">>};
 handle(#{path_info := [<<"slow">>]})
 ->

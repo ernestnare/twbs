@@ -131,14 +131,23 @@ files come straight back.
    request by sending a byte at a time. A body comes in with
    `Content-Length` or chunked, up to `max_body`; a bigger one, up to
    `max_upload`, waits until the request reaches a handler. Two
-   `Content-Length` or `Transfer-Encoding` headers get 400.
+   `Content-Length` or `Transfer-Encoding` headers get 400, as do a
+   `Transfer-Encoding` on HTTP/1.0, a Host that isn't a host, and a header
+   value with CR, LF or NUL in it (a folded line included); blanks around
+   a value are trimmed. One empty line before the request line is
+   skipped. HTTP/1.2 and later 1.x are read as HTTP/1.1, and other
+   versions get 505. In absolute-form (`GET http://host/path`) the
+   request line's host replaces the Host header. `100 Continue` goes only
+   to HTTP/1.1 clients.
 5. **Context.** The connection reads its listener's context again, so a
    connection that waited for this request answers it with the options as
    they are now. It marks itself busy, fills in the scheme and the client
    (from `X-Forwarded-For` and `X-Forwarded-Proto` behind a trusted proxy),
    and gives the request an id: a trusted proxy's `X-Request-Id`, else a
    new one.
-6. **Dispatch** (`twbs_router:dispatch/2`), in this order:
+6. **Dispatch** (`twbs_router:dispatch/2`). `OPTIONS *` gets 200 with
+   `Allow`, and `CONNECT`, which only a proxy answers, 501. Then, in this
+   order:
    1. the redirect to HTTPS, for plain HTTP when `redirect` is on;
    2. the virtual host, from the Host header;
    3. `/healthz`, before the rate limit so a health check is never limited;
@@ -158,7 +167,9 @@ files come straight back.
    deleted after the answer, and a text answer of 1 KB or more is gzipped
    for clients that accept it.
 8. **Answer.** Middleware `response/3` runs in reverse order. The
-   connection adds the framing (`Content-Length` or chunked), CORS
+   connection adds the framing (`Content-Length` or chunked, in place of
+   any `Content-Length`, `Transfer-Encoding` or `Connection` the handler
+   set; a 205 loses its body), CORS
    headers, security headers, the Content-Security-Policy, the isolation
    headers (`coop`, `coep`, `corp`), the Permissions-Policy, HSTS over
    HTTPS, and `X-Request-Id`, and writes the response. Every write has
@@ -187,11 +198,18 @@ files come straight back.
   default), with the contents of files up to 32 KB, because every look at
   the disk costs half a millisecond or more on Windows.
 - **Conditional requests.** The ETag and Last-Modified come from the
-  file's size and modification time. `Cache-Control: no-cache` by default
-  makes browsers revalidate and usually get a short 304; `cache_control`
-  rules replace it per path prefix or extension.
-- **Ranges.** A single range gets 206, past the end 416. Several ranges or
-  an `If-Range` for an older version send the whole file.
+  file's size and modification time, a time in the future sent as now.
+  `Cache-Control: no-cache` by default makes browsers revalidate and
+  usually get a short 304; `cache_control` rules replace it per path
+  prefix or extension. In the order of RFC 9110, 13.2.2: `If-Match`
+  (strong comparison), else `If-Unmodified-Since`, gives 412; then
+  `If-None-Match`, else `If-Modified-Since`, gives 304. Dates are read in
+  all three HTTP forms.
+- **Methods.** GET and HEAD; other methods HTTP defines get 405 with
+  `Allow`, and ones it doesn't 501.
+- **Ranges.** A single range gets 206, past the end 416; the unit's name
+  is compared without case. Several ranges or an `If-Range` for an older
+  version send the whole file.
 - **Gzip.** Text files between 1 KB and 1 MB, compressed once per version
   of the file and kept. Bigger files are streamed in 64 KB chunks as they
   are, never read whole into memory.
@@ -228,8 +246,10 @@ is checked against the operation it matches and converted (`params`,
 
 - Listening on loopback by default; `ip => any` opens the network.
 - Paths checked as above; uploads in a private folder with random names.
-- Request smuggling (two lengths) and response splitting (line breaks in
-  a handler's headers) refused.
+- Request smuggling refused: two lengths, `Transfer-Encoding` on
+  HTTP/1.0, CR, LF or NUL in a header value, and a folded header all get
+  400. Response splitting (line breaks in a handler's headers) refused,
+  and the framing headers are twbs's alone.
 - Bearer tokens compared as hashes, kept out of crash reports and
   `sys:get_status/1`; `auth_failures` makes a client that keeps guessing
   get 429 even with a good token.

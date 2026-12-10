@@ -6,7 +6,7 @@ Part of twbs, not for use on its own; see `twbs`.
 """.
 
 %% For twbs's other modules.
--export([compress/3, method_not_allowed/1, serve_static/5]).
+-export([compress/3, method_not_allowed/2, serve_static/5]).
 
 -include("../include/twbs.hrl").
 -include_lib("kernel/include/file.hrl").
@@ -26,7 +26,7 @@ serve_static(Req = #{method := Method, path := RawPath}, Segments, DocRoot, Fmt,
 		File -> file_response(File, maps:get(headers, Req), Fmt)
 	end
 ;
-serve_static(_Req, _Segments, _DocRoot, Fmt, _Ttl) -> method_not_allowed(Fmt).
+serve_static(#{method := Method}, _Segments, _DocRoot, Fmt, _Ttl) -> method_not_allowed(Method, Fmt).
 
 %% ---------------------------------------------------------------------
 %% Finding the file. On Windows every look at the disk costs half a
@@ -155,11 +155,15 @@ case_insensitive()
 	end
 .
 
-method_not_allowed(Fmt)
+%% 405 for a method HTTP defines, with the ones that would do; 501 for one
+%% twbs doesn't know at all (RFC 9110, 9.1). Only known methods arrive as
+%% atoms, and CONNECT never gets here.
+method_not_allowed(Method, Fmt) when is_atom(Method)
 ->
 	{405, Headers, Body} = twbs_http:error_page(405, Fmt),
 	{405, [{"Allow", "GET, HEAD"} | Headers], Body}
-.
+;
+method_not_allowed(_Method, Fmt) -> twbs_http:error_page(501, Fmt).
 
 %% Refuse anything that could climb out of DocRoot: "..", drive letters,
 %% backslashes, and slashes that came in encoded as %2F. Windows drops
@@ -210,15 +214,52 @@ file_response(Found = {file, File, Size, MTime, _Contents}, Headers, Fmt)
 	Type = content_type(File),
 	Gzip = wants_gzip(Type, Size, Headers),
 	ETag = etag(Size, MTime, Gzip),
+	%% A file dated in the future (a clock that was wrong, an unpacked
+	%% archive) is sent as changed now (RFC 9110, 8.8.2.1).
+	Modified = min(MTime, erlang:system_time(second)),
 	Vary = case compressible(Type) of
 		true -> [{"Vary", "Accept-Encoding"}];
 		false -> []
 	end,
-	Cache = [{"ETag", ETag}, {"Last-Modified", twbs_http:http_date(MTime)}, {"Cache-Control", "no-cache"} | Vary],
-	case {not_modified(Headers, ETag, MTime), Gzip} of
-		{true, _} -> {304, Cache, <<>>};
-		{false, true} -> gzip_response(Found, Type, Cache, Fmt);
-		{false, false} -> plain_response(Found, Type, Cache, ETag, Headers)
+	Cache = [{"ETag", ETag}, {"Last-Modified", twbs_http:http_date(Modified)}, {"Cache-Control", "no-cache"} | Vary],
+	case {precondition(Headers, ETag, Modified), Gzip} of
+		{failed, _} -> twbs_http:error_page(412, Fmt);
+		{not_modified, _} -> {304, Cache, <<>>};
+		{ok, true} -> gzip_response(Found, Type, Cache, Fmt);
+		{ok, false} -> plain_response(Found, Type, Cache, ETag, Headers)
+	end
+.
+
+%% In the order of RFC 9110, 13.2.2: If-Match, else If-Unmodified-Since,
+%% can fail the request with 412; then If-None-Match, else
+%% If-Modified-Since, can make it a 304.
+precondition(Headers, ETag, Modified)
+->
+	case may_go_ahead(Headers, ETag, Modified) of
+		false -> failed;
+		true
+		->
+			case not_modified(Headers, ETag, Modified) of
+				true -> not_modified;
+				false -> ok
+			end
+	end
+.
+
+%% If-Match compares strongly: a W/ tag never matches (RFC 9110, 13.1.1).
+may_go_ahead(Headers, ETag, Modified)
+->
+	case twbs_conn:header(<<"if-match">>, Headers) of
+		undefined
+		->
+			case twbs_http:parse_http_date(twbs_conn:header(<<"if-unmodified-since">>, Headers)) of
+				{ok, Since} -> Modified =< Since;
+				error -> true
+			end;
+		Tags
+		->
+			Wanted = [twbs_text:trim(Tag) || Tag <- binary:split(Tags, <<",">>, [global])],
+			lists:member(<<"*">>, Wanted) orelse lists:member(ETag, Wanted)
 	end
 .
 
@@ -304,13 +345,13 @@ etag(Size, MTime, Gzip)
 .
 
 %% If-None-Match wins over If-Modified-Since (RFC 9110, 13.2.2).
-not_modified(Headers, ETag, MTime)
+not_modified(Headers, ETag, Modified)
 ->
 	case twbs_conn:header(<<"if-none-match">>, Headers) of
 		undefined
 		->
 			case twbs_http:parse_http_date(twbs_conn:header(<<"if-modified-since">>, Headers)) of
-				{ok, Since} -> MTime =< Since;
+				{ok, Since} -> Modified =< Since;
 				error -> false
 			end;
 		Tags
@@ -336,14 +377,23 @@ range(Headers, Size, ETag)
 	end
 .
 
-parse_range(<<"bytes=", Spec/binary>>, Size)
+%% The unit's name is compared without case (RFC 9110, 14.1).
+parse_range(Range, Size)
+->
+	case binary:split(Range, <<"=">>) of
+		[Unit, Spec] -> bytes_range(twbs_text:lower(twbs_text:trim(Unit)), Spec, Size);
+		_ -> full
+	end
+.
+
+bytes_range(<<"bytes">>, Spec, Size)
 ->
 	case binary:split(Spec, <<"-">>) of
 		[From, To] -> byte_range(range_number(From), range_number(To), Size);
 		_ -> full
 	end
 ;
-parse_range(_Range, _Size) -> full.
+bytes_range(_Unit, _Spec, _Size) -> full.
 
 range_number(<<>>) -> none;
 range_number(Text)

@@ -65,6 +65,14 @@
 	"^[a-z][a-z0-9-]*=",
 	"(?:(?<source>\\*|self|src|\"[^\"]+\")|\\( *(?:(?&source)(?: +(?&source))*)? *\\))",
 	"(?:; *report-to=[A-Za-z0-9_-]+)?$"]).
+%% A Host header's value: a name or IPv4 address, or an IPv6 address in
+%% brackets, then maybe a port.
+-define(HOST_PATTERN, "^(?:\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9._~!$&'()*+,;=%-]*)(?::[0-9]*)?$").
+%% Headers a response gets from twbs alone: a handler's copies would
+%% contradict the framing twbs sends.
+-define(FRAMING_HEADERS, [<<"content-length">>, <<"transfer-encoding">>, <<"connection">>]).
+%% What OPTIONS * is told the server can do.
+-define(SERVER_METHODS, "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS").
 -define(CALL_TIMEOUT, 5000).
 -define(ROUTES, twbs_routes).
 -define(CONNS, twbs_connections).
