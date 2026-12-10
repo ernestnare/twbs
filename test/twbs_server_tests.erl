@@ -372,7 +372,7 @@ drain_test()
 	ok = twbs_test_lib:send_req(Idle, "GET", "/nope", []),
 	{404, _, _} = twbs_test_lib:recv_response(Idle),
 	_ = twbs_test_lib:async(slow, "GET", "/t/slow", [], <<>>),
-	timer:sleep(300),
+	wait_for_connections(1, 1, 500),
 	Started = erlang:monotonic_time(millisecond),
 	ok = twbs:stop(),
 	Took = erlang:monotonic_time(millisecond) - Started,
@@ -386,11 +386,30 @@ drain_timeout_test()
 ->
 	{ok, _} = twbs:start(#{port => ?PORT, routes => [{"/t", twbs_test_handler}], limits => #{drain_timeout => 200}}),
 	_ = twbs_test_lib:async(slow, "GET", "/t/slow", [], <<>>),
-	timer:sleep(200),
+	wait_for_connections(1, 0, 500),
 	Started = erlang:monotonic_time(millisecond),
 	ok = twbs:stop(),
 	?assert(erlang:monotonic_time(millisecond) - Started < 700),
 	?assertEqual(closed, twbs_test_lib:await(slow, 5000))
+.
+
+%% Waits, 10 ms at a time, until the server has Busy connections working
+%% on a request and Idle ones waiting for one, so that stop/0 comes in the
+%% middle of the slow request. A fixed pause wasn't enough: on a busy
+%% machine the client hadn't connected yet, stop/0 closed the port first,
+%% and the client crashed with econnrefused. A kept-alive connection is
+%% still busy for a moment after its answer, hence the count of idle ones.
+wait_for_connections(Busy, Idle, 0) -> error({connections, Busy, Idle, ets:tab2list(twbs_connections)});
+wait_for_connections(Busy, Idle, Tries)
+->
+	Now = [{length(ets:match_object(twbs_connections, {'_', State, '_'})), State} || State <- [busy, idle]],
+	case Now of
+		[{Busy, busy}, {Idle, idle}] -> ok;
+		_
+		->
+			timer:sleep(10),
+			wait_for_connections(Busy, Idle, Tries - 1)
+	end
 .
 
 %% With loopback (the default), IPv6's ::1 answers too where the machine
