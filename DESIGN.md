@@ -124,7 +124,9 @@ files come straight back.
 2. **Hand-off.** The acceptor spawns the connection process, enters it as
    idle in `twbs_connections`, gives it the socket and sends `{go, Sock}`.
 3. **TLS.** For HTTPS, the connection process runs the handshake, with a
-   10 s limit. TLS 1.2 and 1.3; ALPN offers `http/1.1` only.
+   10 s limit. TLS 1.2 and 1.3; ALPN offers `http/1.1` only. TLS 1.2 only
+   with ECDHE and AES-GCM or ChaCha20, no CCM_8 suites, the server's order
+   winning, and no renegotiation (RFC 9846).
 4. **Read.** The VM's HTTP parser reads the request line and headers,
    within `header_timeout` and `max_header_size`. Each read gets only the
    time left until an absolute deadline, so a client can't stretch a
@@ -245,6 +247,8 @@ is checked against the operation it matches and converted (`params`,
 ## Security
 
 - Listening on loopback by default; `ip => any` opens the network.
+- TLS 1.2 and 1.3 only, every suite with forward secrecy and AEAD, chosen
+  in the server's order; no renegotiation.
 - Paths checked as above; uploads in a private folder with random names.
 - Request smuggling refused: two lengths, `Transfer-Encoding` on
   HTTP/1.0, CR, LF or NUL in a header value, and a folded header all get

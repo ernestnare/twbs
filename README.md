@@ -557,6 +557,11 @@ mkcert -cert-file certs/localhost-cert.pem -key-file certs/localhost-key.pem loc
 connections pick up the new files within 30 seconds, or straight away
 with `twbs:reload_certificates()`.
 
+twbs speaks TLS 1.3 and 1.2. TLS 1.2 is limited to ECDHE with AES-GCM or
+ChaCha20, so every connection has forward secrecy; the CCM_8 suites,
+meant for small devices, are left out of both. The server's order of
+suites wins over the client's, and clients can't ask to renegotiate.
+
 ## Options
 
 `twbs:start(Options)` takes a map, and every key is optional. The same keys

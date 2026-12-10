@@ -41,6 +41,7 @@ features_test_()
 		{"JSON access log", ?_test(json_log())},
 		{"refused connections reported", ?_test(with(client_options(), fun refused_event/0))},
 		{"certificates reloaded", ?_test(certificates())},
+		{"TLS: strong suites in the server's order, no renegotiation", ?_test(tls_settings())},
 		{"gzip for handler answers", ?_test(with(#{}, fun gzip/0))},
 		{"gzip can be turned off", ?_test(with(#{compress => false}, fun no_gzip/0))},
 		{"streamed answers", ?_test(with(#{}, fun streams/0))},
@@ -761,6 +762,40 @@ server_cert()
 	{ok, Der} = ssl:peercert(Sock),
 	ok = ssl:close(Sock),
 	Der
+.
+
+%% RFC 9846, E.5: TLS 1.2 only with forward secrecy (no static ECDH), no
+%% CCM_8, and the server's order wins over the client's. Renegotiation is
+%% refused. The test certificates are P-256, so TLS 1.2 uses ECDHE_ECDSA.
+tls_settings()
+->
+	{ok, _} = application:ensure_all_started(ssl),
+	Certs = twbs_test_lib:make_certs(twbs_test_lib:tmp_dir()),
+	with(#{https => Certs#{port => twbs_test_lib:tls_port()}}, fun tls_checks/0)
+.
+
+tls_checks()
+->
+	Refused = [
+		{'tlsv1.2', "TLS_ECDH_ECDSA_WITH_AES_128_GCM_SHA256"},
+		{'tlsv1.2', "TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8"},
+		{'tlsv1.3', "TLS_AES_128_CCM_8_SHA256"}],
+	[?assertMatch({error, _}, tls_connect(Version, [Suite])) || {Version, Suite} <- Refused],
+	%% The client would rather have AES-128; the server's list puts AES-256 first.
+	Preferred = ["TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"],
+	{ok, Sock} = tls_connect('tlsv1.2', Preferred),
+	{ok, [{selected_cipher_suite, Chosen}]} = ssl:connection_information(Sock, [selected_cipher_suite]),
+	?assertMatch(#{key_exchange := ecdhe_ecdsa, cipher := aes_256_gcm}, Chosen),
+	?assertMatch({error, _}, ssl:renegotiate(Sock)),
+	ok = ssl:close(Sock),
+	{ok, Tls13} = tls_connect('tlsv1.3', ["TLS_AES_128_GCM_SHA256"]),
+	ok = ssl:close(Tls13)
+.
+
+tls_connect(Version, Suites)
+->
+	Opts = [{verify, verify_none}, {versions, [Version]}, {ciphers, [ssl:str_to_suite(Suite) || Suite <- Suites]}],
+	ssl:connect("localhost", twbs_test_lib:tls_port(), [binary, {active, false} | Opts], 5000)
 .
 
 %% ---------------------------------------------------------------------

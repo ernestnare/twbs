@@ -1679,20 +1679,40 @@ stop_logging()
 	ok
 .
 
-%% TLS 1.2 and 1.3 only. ALPN settles on HTTP/1.1, so clients that would
-%% rather speak HTTP/2 know not to try it here. log_level hides the notice
-%% ssl logs for every client that gives up on a handshake (browsers do it
-%% all the time with self-signed certificates); real problems still show.
+%% TLS 1.2 and 1.3 only, with the suites cipher_suites/0 keeps, and the
+%% server's order winning so a client can't pick a weaker one by listing it
+%% first (RFC 9846, E.5). Renegotiation is a whole new handshake that an
+%% HTTP/1.1 server never needs, so clients can't ask for one. ALPN settles
+%% on HTTP/1.1, so clients that would rather speak HTTP/2 know not to try
+%% it here. log_level hides the notice ssl logs for every client that gives
+%% up on a handshake (browsers do it all the time with self-signed
+%% certificates); real problems still show.
 ssl_options(Tls = #{certfile := CertFile, keyfile := KeyFile})
 ->
 	Fixed = [
 		{certfile, CertFile},
 		{keyfile, KeyFile},
 		{versions, ['tlsv1.3', 'tlsv1.2']},
+		{ciphers, cipher_suites()},
+		{honor_cipher_order, true},
+		{client_renegotiation, false},
 		{alpn_preferred_protocols, [<<"http/1.1">>]},
 		{log_level, warning}],
 	Optional = [{Key, Value} || Key <- [cacertfile, password], {ok, Value} <- [maps:find(Key, Tls)]],
 	Fixed ++ Optional
+.
+
+%% OTP's default suites, strongest first, less those twbs doesn't want: in
+%% TLS 1.3 CCM_8, whose 8-byte tag is meant for small devices; in TLS 1.2
+%% all but ECDHE with AES-GCM or ChaCha20, so every key exchange has
+%% forward secrecy (RFC 9846, E.5).
+cipher_suites() -> [Suite || Suite <- ssl:cipher_suites(default, 'tlsv1.3'), strong_suite(Suite)].
+
+strong_suite(#{key_exchange := any, cipher := Cipher}) -> Cipher =/= aes_128_ccm_8;
+strong_suite(#{key_exchange := Exchange, cipher := Cipher})
+->
+	lists:member(Exchange, [ecdhe_ecdsa, ecdhe_rsa])
+		andalso lists:member(Cipher, [aes_128_gcm, aes_256_gcm, chacha20_poly1305])
 .
 
 %% What a connection handler needs to know about the port it came in on.
